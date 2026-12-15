@@ -14,6 +14,7 @@ import os
 import streamlit as st
 
 from api_client import ApiClientError, DashboardApiClient
+from command_centre import page_command_centre
 
 DEFAULT_API_URL = os.environ.get("API_BASE_URL", "http://127.0.0.1:8000")
 
@@ -65,6 +66,7 @@ def _render_sidebar() -> str:
     page = st.sidebar.radio(
         "Navigation",
         [
+            "AI Command Centre",
             "Portfolio Overview",
             "Businesses",
             "Products & Tasks",
@@ -1003,7 +1005,10 @@ def main() -> None:
     page = _render_sidebar()
     client = _get_client()
 
-    if page == "Portfolio Overview":
+    if page == "AI Command Centre":
+        if _require_token():
+            page_command_centre(client)
+    elif page == "Portfolio Overview":
         _page_portfolio(client)
     elif page == "Businesses":
         _page_businesses(client)

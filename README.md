@@ -250,6 +250,21 @@ Every agent (including the Portfolio Manager) now receives this report in its co
 
 A `growth` task reviews actual performance (finance report, deliverables, memory) and proposes product v2s, bundles, pricing changes, research requests, or pausing a product. It never creates work directly: the orchestrator turns its proposals into a Portfolio Manager evaluation task, and the Portfolio Manager decides what to assign (plans still wait in the Approval Inbox unless standing permission is on). Growth uses AI budget like other live agents; Finance does not.
 
+## AI Command Centre (agent monitoring)
+
+The dashboard opens on **AI Command Centre**: a live, auto-refreshing (5–60 s) view of every agent ordered by rank in the chain of command:
+
+| Rank | Agent | Role |
+|---|---|---|
+| #1 | Portfolio Manager | Commander and sole dispatcher |
+| #2 | Finance Agent | Advisor (deterministic, no AI cost) |
+| #3 | Growth Agent | Advisor |
+| #4 | Research Agent | Operator |
+| #5 | Product Agent | Operator |
+| #6 | Marketing Agent | Operator (paid ads only via the Approval Inbox) |
+
+It shows system health (emergency stop, execution flag, provider, open tasks, pending approvals, last activity, AI spend vs daily/monthly caps), an org chart coloured by live state (working / awaiting approval / queued / idle / stopped), a ranked leaderboard (queue, 7-day runs, success rate, failures, average duration and turns, tokens, estimated cost today/month), a card per agent with its current tasks, configured model and last output/telemetry, and a recent-activity feed. Data comes from the read-only owner endpoint `GET /api/v1/agents/overview`; every figure is from database rows (no estimates beyond the existing AI cost estimates).
+
 ## Running locally with Docker
 
 ```bash
@@ -313,6 +328,7 @@ from scratch using the real migrations.
 | GET | `/api/v1/portfolio/agent-runs` | owner | Owner-level list of agent runs across all businesses |
 | GET | `/api/v1/portfolio/overview` | owner | Explicitly authorised owner-level portfolio view across all businesses |
 | GET | `/api/v1/orchestrator/status` | owner | Estimated AI spend vs daily/monthly caps, limits, and the runnable task queue |
+| GET | `/api/v1/agents/overview` | owner | Every agent in rank order with live state, queue, success rate, latency, tokens, estimated cost and last output |
 | POST | `/api/v1/orchestrator/tick` | owner | Run one orchestrator step (same logic as the background worker) |
 | GET | `/api/v1/businesses/{business_id}/memory` | owner | Business-scoped persistent agent memory |
 | GET | `/api/v1/businesses/{business_id}/finance/report?month=YYYY-MM` | owner | Deterministic P&L, margins, estimated AI spend and alerts |

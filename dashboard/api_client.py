@@ -267,6 +267,9 @@ class DashboardApiClient:
 
     # --- Orchestrator & memory (Milestone 8) ---------------------------------
 
+    def get_agents_overview(self) -> dict[str, Any]:
+        return self._request("GET", "/api/v1/agents/overview")
+
     def get_orchestrator_status(self) -> dict[str, Any]:
         return self._request("GET", "/api/v1/orchestrator/status")
 

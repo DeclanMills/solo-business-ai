@@ -5,6 +5,8 @@
 * ``POST /orchestrator/tick``    — run ONE orchestrator step synchronously (same
   code path as the background worker; useful when the worker is not running).
 * ``GET  /businesses/{id}/memory`` — business-scoped persistent agent memory.
+* ``GET  /agents/overview``      — every agent in rank order with live state,
+  queue, success rate, latency, tokens and estimated cost (read-only).
 """
 
 from datetime import datetime
@@ -27,6 +29,7 @@ from app.api.deps import get_app_settings, get_db
 from app.auth.owner import Owner, require_owner
 from app.auth.permissions import BusinessContext, require_business_access
 from app.config import Settings
+from app.services.agent_monitor import build_agent_overview
 
 router = APIRouter(tags=["orchestrator"])
 
@@ -173,3 +176,13 @@ def business_memory(
 ) -> list[MemoryEntryResponse]:
     rows = list_memory(db, business_id=ctx.business_id, limit=limit)
     return [MemoryEntryResponse.model_validate(r) for r in rows]
+
+
+@router.get("/agents/overview")
+def agents_overview(
+    owner: Owner = Depends(require_owner),
+    db: Session = Depends(get_db),
+    settings: Settings = Depends(get_app_settings),
+) -> dict:
+    """Owner-level agent monitoring snapshot, ordered by rank (Portfolio Manager first)."""
+    return build_agent_overview(db, settings, owner=owner)

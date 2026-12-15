@@ -41,6 +41,7 @@ class _TestClientTransport(httpx.BaseTransport):
 def test_dashboard_app_compiles_cleanly():
     py_compile.compile(str(DASHBOARD_DIR / "app.py"), doraise=True)
     py_compile.compile(str(DASHBOARD_DIR / "api_client.py"), doraise=True)
+    py_compile.compile(str(DASHBOARD_DIR / "command_centre.py"), doraise=True)
 
 
 def test_dashboard_client_full_owner_workflow(client):
