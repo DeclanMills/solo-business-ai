@@ -36,7 +36,7 @@ from datetime import datetime, timezone
 from decimal import Decimal
 from uuid import UUID
 
-from sqlalchemy import func, select
+from sqlalchemy import func, select, text
 from sqlalchemy.orm import Session, aliased
 
 from app.agents.assignments import AssignmentDecision, extract_assignment_decision
@@ -210,6 +210,45 @@ def task_cost_limit(task: Task, settings: Settings) -> Decimal:
     )
 
 
+IN_FLIGHT_TASK_STATUSES = ("claimed", "running")
+# Key for the transaction-level advisory lock that serialises the claim + spend
+# decision across concurrent workers on PostgreSQL ("SBAI" + "CLM").
+CLAIM_ADVISORY_LOCK_KEY = 0x5342_4149_434C_4D
+
+
+def get_in_flight_reservations(
+    session: Session, settings: Settings, *, owner: Owner
+) -> dict[UUID, Decimal]:
+    """Budget still reserved by tasks another worker has claimed or is running.
+
+    A run only records its estimated cost turn by turn, so until it finishes the
+    spend totals under-count it. Each in-flight task therefore reserves the part
+    of its cost limit that its running agent run has not recorded yet. Returned
+    per business; never negative.
+    """
+    run_cost = (
+        select(
+            AgentRun.task_id.label("task_id"),
+            func.coalesce(func.sum(AgentRun.total_estimated_cost_usd), 0).label("recorded"),
+        )
+        .where(AgentRun.status == "running")
+        .group_by(AgentRun.task_id)
+        .subquery()
+    )
+    with owner_portfolio_scope(session, owner=owner):
+        rows = session.execute(
+            select(Task.business_id, Task.cost_limit_usd, run_cost.c.recorded)
+            .outerjoin(run_cost, run_cost.c.task_id == Task.id)
+            .where(Task.status.in_(IN_FLIGHT_TASK_STATUSES))
+        ).all()
+    reserved: dict[UUID, Decimal] = {}
+    for biz_id, limit, recorded in rows:
+        cap = Decimal(limit if limit is not None else settings.default_task_cost_limit_usd)
+        left = max(Decimal("0"), cap - Decimal(str(recorded or 0)))
+        reserved[biz_id] = reserved.get(biz_id, Decimal("0")) + left
+    return reserved
+
+
 # ---------------------------------------------------------------------------
 # Task selection
 # ---------------------------------------------------------------------------
@@ -359,9 +398,17 @@ def _claim_next_runnable(
     other businesses. Returns ``(task, blocked)`` where ``blocked`` describes the
     first skipped candidate when no affordable task exists.
     """
+    if is_pg:
+        # Serialise "read spend -> pick task -> mark claimed" across workers. The
+        # lock is transaction-scoped: it is released when the caller commits the
+        # claim (or rolls back), so model calls still run in parallel.
+        session.execute(
+            text("SELECT pg_advisory_xact_lock(:key)"), {"key": CLAIM_ADVISORY_LOCK_KEY}
+        )
     budgets = {
         b.business_id: b for b in get_business_budget_statuses(session, owner=owner).values()
     }
+    reserved = get_in_flight_reservations(session, settings, owner=owner)
     first_blocked: tuple[Task, BusinessBudgetStatus, Decimal] | None = None
     blocked_names: set[str] = set()
     offset = 0
@@ -381,7 +428,8 @@ def _claim_next_runnable(
         for cand in candidates:
             budget = budgets.get(cand.business_id)
             cost = task_cost_limit(cand, settings)
-            if budget is not None and not budget.can_afford(cost):
+            in_flight = reserved.get(cand.business_id, Decimal("0"))
+            if budget is not None and not budget.can_afford(cost + in_flight):
                 blocked_names.add(budget.business_name)
                 if first_blocked is None:
                     first_blocked = (cand, budget, cost)
@@ -866,13 +914,15 @@ def run_orchestrator_tick(
 
     cost_limit = task_cost_limit(task, settings)
     spend = get_spend_status(session, settings, owner=owner)
-    if not spend.can_afford(cost_limit):
+    in_flight = sum(get_in_flight_reservations(session, settings, owner=owner).values(), Decimal("0"))
+    if not spend.can_afford(cost_limit + in_flight):
         session.rollback()
         return TickResult(
             status="spend_cap_reached",
             message=(
                 f"Next task needs up to ${cost_limit} but remaining estimated AI budget is "
-                f"${spend.daily_remaining_usd} today / ${spend.monthly_remaining_usd} this month."
+                f"${spend.daily_remaining_usd} today / ${spend.monthly_remaining_usd} this month"
+                + (f", with up to ${in_flight} reserved by tasks already running." if in_flight else ".")
             ),
             business_id=biz_id,
             task_id=task_id,

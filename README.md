@@ -208,6 +208,8 @@ Safety limits (all in `.env`; see `.env.example`):
 | `DAILY_AI_COST_LIMIT_USD` | `2.00` | Portfolio-wide estimated AI spend cap per UTC day |
 | `MONTHLY_AI_COST_LIMIT_USD` | `20.00` | Portfolio-wide estimated AI spend cap per calendar month |
 | _(per business)_ `monthly_budget_usd` | none | Optional per-business estimated AI spend cap per calendar month, set on the business. A business whose remaining budget cannot cover its next task's cost limit is skipped (other businesses keep running). Shown on the Orchestrator page. Counts only estimated AI usage, never actual financial entries. |
+
+Several workers can share one queue. On PostgreSQL the claim step (read spend, pick a task, mark it claimed) is serialised with a transaction-level advisory lock and rows are locked with `FOR UPDATE SKIP LOCKED`, so no task is run twice. Tasks already claimed or running reserve the unspent part of their cost limit, so racing workers cannot together exceed the daily/monthly caps or a business budget.
 | `DEFAULT_TASK_COST_LIMIT_USD` | per-task | A task only starts if its own limit fits in the remaining daily and monthly budget |
 | `MAX_WORKFLOW_DEPTH` | `4` | Stops handover chains from growing without limit |
 | `MAX_AGENT_TASKS_PER_BUSINESS_PER_DAY` | `20` | Caps agent-created tasks per business per day |
