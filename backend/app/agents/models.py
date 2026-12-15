@@ -61,6 +61,7 @@ class TurnRequest:
     task_title: str
     task_description: str | None
     previous_summary: str | None
+    business_context: dict[str, Any] = field(default_factory=dict)
 
 
 @dataclass(frozen=True)
@@ -73,6 +74,7 @@ class TurnResult:
     output_text: str
     done: bool = True
     proposed_approval: ProposedApproval | None = None
+    web_search_calls: int = 0
 
 
 class AgentModelClient(Protocol):

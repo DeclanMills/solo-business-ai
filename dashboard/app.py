@@ -378,19 +378,46 @@ def _page_products_and_tasks(client: DashboardApiClient) -> None:
         if not tasks:
             st.info("No tasks queued for this business yet.")
         else:
+            valid_roles = ["research", "product", "portfolio_manager"]
             for t in tasks:
                 with st.container(border=True):
-                    c1, c2 = st.columns([4, 1])
+                    c1, c2, c3, c4 = st.columns([4, 1.5, 1.2, 1])
                     c1.write(
                         f"**{t['title']}** (`{t['task_type']}`) — status: `{t['status']}` · "
                         f"limit: `${t['cost_limit_usd'] or 'default'}` · max turns: `{t['max_turns']}`"
                     )
-                    if t["status"] == "queued" and c2.button("Cancel", key=f"cancel_{t['id']}"):
-                        try:
-                            client.cancel_task(biz["id"], t["id"])
-                            st.rerun()
-                        except ApiClientError as exc:
-                            st.error(exc.detail)
+                    if t["status"] == "queued":
+                        default_idx = (
+                            valid_roles.index(t["task_type"])
+                            if t["task_type"] in valid_roles
+                            else 0
+                        )
+                        role_choice = c2.selectbox(
+                            "Role",
+                            valid_roles,
+                            index=default_idx,
+                            key=f"role_{t['id']}",
+                            label_visibility="collapsed",
+                        )
+                        if c3.button("Run Task", key=f"run_{t['id']}", type="primary"):
+                            try:
+                                run_res = client.run_task(
+                                    biz["id"], t["id"], agent_role=role_choice
+                                )
+                                st.success(
+                                    f"Run finished ({run_res['status']}, provider={run_res['provider']}, "
+                                    f"est. cost=${run_res['total_estimated_cost_usd']}). "
+                                    "Open Agent Runs to read the full output."
+                                )
+                                st.rerun()
+                            except ApiClientError as exc:
+                                st.warning(f"Run blocked: {exc.detail}")
+                        if c4.button("Cancel", key=f"cancel_{t['id']}"):
+                            try:
+                                client.cancel_task(biz["id"], t["id"])
+                                st.rerun()
+                            except ApiClientError as exc:
+                                st.error(exc.detail)
 
 
 def _page_approvals(client: DashboardApiClient) -> None:
@@ -557,17 +584,31 @@ def _page_agent_runs(client: DashboardApiClient) -> None:
             {
                 "Started": r["started_at"],
                 "Role": r["agent_role"],
+                "Provider": r["provider"],
                 "Model": r["model"],
                 "Status": r["status"],
                 "Turns": r["turns_used"],
                 "Est. Cost (USD)": f"${r['total_estimated_cost_usd']}",
-                "Summary / Error": r["output_summary"] or r["error_message"] or "—",
             }
             for r in runs
         ],
         use_container_width=True,
         hide_index=True,
     )
+
+    st.subheader("Full Agent Outputs")
+    for r in runs:
+        label = (
+            f"{r['agent_role']} · {r['status']} · {r['provider']}/{r['model']} "
+            f"(${r['total_estimated_cost_usd']})"
+        )
+        with st.expander(label):
+            if r["error_message"]:
+                st.error(r["error_message"])
+            if r["output_summary"]:
+                st.markdown(r["output_summary"])
+            else:
+                st.caption("No output text recorded for this run.")
 
 
 def main() -> None:

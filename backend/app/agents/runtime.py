@@ -21,7 +21,7 @@ from decimal import Decimal
 import time
 from uuid import UUID
 
-from sqlalchemy import select
+from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
 from app.agents.models import (
@@ -33,7 +33,16 @@ from app.agents.models import (
 from app.agents.tracing import TraceRecorder, create_default_tracer
 from app.auth.owner import Owner
 from app.config import Settings
-from app.db.models import AIUsageCost, AgentRun, Approval, AuditLog, Business, Task
+from app.db.models import (
+    AIUsageCost,
+    AgentRun,
+    Approval,
+    AuditLog,
+    Business,
+    FinancialEntry,
+    Product,
+    Task,
+)
 from app.db.scope import business_scope, owner_portfolio_scope
 from app.services import emergency_stop
 from app.services.emergency_stop import EmergencyStopActiveError
@@ -55,6 +64,57 @@ def _fresh_business_status(session: Session, business_id: UUID) -> str | None:
         .where(Business.id == business_id)
         .execution_options(populate_existing=True)
     ).scalar_one_or_none()
+
+
+def _build_business_context(scoped, session: Session, business_id: UUID) -> dict:
+    """Build a strictly real database snapshot for the agent prompt."""
+    biz = session.get(Business, business_id)
+    if biz is None:
+        return {}
+
+    products = list(
+        session.execute(scoped.select(Product).order_by(Product.created_at.asc())).scalars().all()
+    )
+    fin_rows = session.execute(
+        select(
+            FinancialEntry.currency,
+            FinancialEntry.entry_type,
+            func.coalesce(func.sum(FinancialEntry.amount), 0),
+        )
+        .where(FinancialEntry.business_id == business_id)
+        .group_by(FinancialEntry.currency, FinancialEntry.entry_type)
+    ).all()
+
+    net_by_currency: dict[str, Decimal] = {}
+    for currency, entry_type, total in fin_rows:
+        dec = Decimal(str(total))
+        current = net_by_currency.get(currency, Decimal("0.00"))
+        net_by_currency[currency] = current + dec if entry_type == "revenue" else current - dec
+
+    ai_total = session.execute(
+        select(func.coalesce(func.sum(AIUsageCost.estimated_cost_usd), 0)).where(
+            AIUsageCost.business_id == business_id
+        )
+    ).scalar_one()
+
+    return {
+        "business_name": biz.name,
+        "business_slug": biz.slug,
+        "business_description": biz.description,
+        "business_currency": biz.currency,
+        "monthly_budget_usd": str(biz.monthly_budget_usd) if biz.monthly_budget_usd else None,
+        "products": [
+            {
+                "name": p.name,
+                "status": p.status,
+                "unit_price": str(p.unit_price) if p.unit_price is not None else None,
+                "currency": p.currency,
+            }
+            for p in products
+        ],
+        "actual_net_by_currency": {k: f"{v:.2f}" for k, v in sorted(net_by_currency.items())},
+        "estimated_ai_usage_cost_usd": f"{Decimal(str(ai_total)):.6f}",
+    }
 
 
 def claim_next_task(
@@ -151,6 +211,7 @@ def execute_task(
         )
         max_turns = task.max_turns or settings.default_task_max_turns
         timeout_seconds = task.timeout_seconds or settings.default_task_timeout_seconds
+        business_context = _build_business_context(scoped, session, business_id)
 
         run = AgentRun(
             business_id=business_id,
@@ -283,6 +344,7 @@ def execute_task(
                     task_title=task.title,
                     task_description=task.description,
                     previous_summary=previous_summary,
+                    business_context=business_context,
                 )
             )
         except Exception as exc:

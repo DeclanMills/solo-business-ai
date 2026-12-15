@@ -3,10 +3,10 @@
 A central management platform for a portfolio of small businesses run with
 the help of AI agents.
 
-**Current status: Milestone 5, Streamlit Owner Dashboard.**
-It builds on Milestones 1–4 by adding a standalone Streamlit owner dashboard in `dashboard/` that connects exclusively to the FastAPI backend via HTTP, with views for Portfolio Overview & Emergency Stop controls, Businesses (create/pause/resume/archive), Products & Tasks, Approval Inbox, Actual Finance Ledger vs. Estimated AI Usage Costs, and Agent Runs.
+**Current status: Milestone 6, Pluggable Live Agents (OpenAI + Built-in Web Search) & Offline Mock Mode.**
+It builds on Milestones 1–5 by adding business-type-agnostic role prompts (`research`, `product`, `portfolio_manager`), an offline zero-cost `mock` provider (default), a live OpenAI Responses API adapter (`AGENT_PROVIDER=openai`) with built-in web search (`web_search_preview`) for the Research Agent whose per-call search cost is included in exact `Decimal` cost tracking and task spending limits, an owner-only manual task execution endpoint (`POST /api/v1/businesses/{id}/tasks/{task_id}/run`), and dashboard Run Task + full output views.
 
-External side-effecting actions remain locked off (`EXTERNAL_ACTIONS_ENABLED=false`) and no paid services are required for local use.
+Live execution remains disabled by default (`AGENT_PROVIDER=mock`, `AGENT_EXECUTION_ENABLED=false`, `EXTERNAL_ACTIONS_ENABLED=false`) and no API key is required for local development or testing.
 
 ---
 
@@ -150,6 +150,27 @@ streamlit run app.py
 ```
 
 Copy the printed token and paste it into **Owner Bearer Token** in the dashboard sidebar at http://localhost:8501.
+
+## Configuring Live OpenAI Agents (when you are ready)
+
+By default, `AGENT_PROVIDER=mock` and `AGENT_EXECUTION_ENABLED=false`, so no money is spent and no API key is needed. When you are ready to run live agents against OpenAI:
+
+1. Set a small hard monthly spending cap in your OpenAI billing dashboard (for example $5–$10).
+2. Edit your local `solo-business-ai/.env` file (never commit it):
+   ```dotenv
+   AGENT_PROVIDER=openai
+   AGENT_EXECUTION_ENABLED=true
+   OPENAI_API_KEY=sk-...
+   OPENAI_MODEL_RESEARCH=gpt-6-luna
+   OPENAI_MODEL_PRODUCT=gpt-6.1-sol
+   OPENAI_MODEL_PORTFOLIO_MANAGER=gpt-6.1-sol
+   OPENAI_WEB_SEARCH_ENABLED=true
+   OPENAI_WEB_SEARCH_COST_PER_CALL_USD=0.025000
+   DEFAULT_TASK_COST_LIMIT_USD=0.50
+   ```
+3. Restart the FastAPI backend (`uvicorn app.main:create_app --factory --reload --port 8000`).
+4. In the Streamlit dashboard (**Portfolio Overview**), explicitly clear the Global Emergency Stop with a reason.
+5. Queue a task under **Products & Tasks** and click **Run Task**. Any proposed external action (publishing, launching, spending) stops in **Approval Inbox** (`awaiting_approval`) and never executes automatically.
 
 ## Running locally with Docker
 

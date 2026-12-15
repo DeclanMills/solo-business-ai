@@ -72,11 +72,21 @@ class Settings(BaseSettings):
     supabase_url: str | None = None
     supabase_service_role_key: SecretStr | None = None
 
-    # --- OpenAI (not used in Milestone 1; no model name is hardcoded) ------
+    # --- Agent provider & OpenAI (no model name is hardcoded) --------------
+    # Default is "mock" (offline, zero cost, no API key needed).
+    # Switch to "openai" in .env only when ready to run live OpenAI calls.
+    agent_provider: Literal["mock", "openai"] = "mock"
     openai_api_key: SecretStr | None = None
+    openai_base_url: str = "https://api.openai.com/v1"
     openai_model_portfolio_manager: str | None = None
     openai_model_research: str | None = None
     openai_model_product: str | None = None
+    openai_web_search_enabled: bool = True
+    openai_web_search_cost_per_call_usd: Decimal = Field(
+        Decimal("0.025000"), ge=0, le=5
+    )
+    openai_input_cost_per_1m_usd: Decimal = Field(Decimal("2.50"), ge=0, le=500)
+    openai_output_cost_per_1m_usd: Decimal = Field(Decimal("10.00"), ge=0, le=500)
 
     # --- Langfuse (not used in Milestone 1) --------------------------------
     langfuse_public_key: SecretStr | None = None

@@ -201,3 +201,12 @@ class DashboardApiClient:
             "/api/v1/portfolio/agent-runs",
             params={"business_id": business_id, "status": status},
         )
+
+    def run_task(
+        self, business_id: str, task_id: str, *, agent_role: str = "research"
+    ) -> dict[str, Any]:
+        return self._request(
+            "POST",
+            f"/api/v1/businesses/{business_id}/tasks/{task_id}/run",
+            json_body={"agent_role": agent_role},
+        )
