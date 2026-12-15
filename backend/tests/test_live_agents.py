@@ -50,6 +50,30 @@ def _make_settings(db_url: str, **overrides) -> Settings:
     return Settings(**defaults)
 
 
+def test_openai_client_uses_configurable_long_read_timeout():
+    settings = Settings(
+        _env_file=None,
+        app_env="test",
+        database_url="sqlite:///./unused.db",
+        agent_provider="openai",
+        openai_api_key="sk-test-placeholder-not-real",
+    )
+    client = OpenAIResponsesClient(settings)
+    assert client._timeout.read == 240.0
+    assert client._timeout.connect == 15.0
+
+    custom = Settings(
+        _env_file=None,
+        app_env="test",
+        database_url="sqlite:///./unused.db",
+        agent_provider="openai",
+        openai_api_key="sk-test-placeholder-not-real",
+        openai_timeout_seconds=180,
+    )
+    assert OpenAIResponsesClient(custom)._timeout.read == 180
+    assert OpenAIResponsesClient(custom, timeout=45)._timeout.read == 45
+
+
 def _seed_business_and_task(
     session,
     *,

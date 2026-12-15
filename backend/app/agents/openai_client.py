@@ -165,7 +165,7 @@ class OpenAIResponsesClient:
         settings: Settings,
         *,
         transport: httpx.BaseTransport | None = None,
-        timeout: float = 90.0,
+        timeout: float | None = None,
     ) -> None:
         if settings.openai_api_key is None:
             raise ModelConfigurationError(
@@ -178,7 +178,8 @@ class OpenAIResponsesClient:
         self._input_cost_per_1m = settings.openai_input_cost_per_1m_usd
         self._output_cost_per_1m = settings.openai_output_cost_per_1m_usd
         self._transport = transport
-        self._timeout = timeout
+        read_timeout = timeout if timeout is not None else settings.openai_timeout_seconds
+        self._timeout = httpx.Timeout(connect=15.0, read=read_timeout, write=30.0, pool=15.0)
 
     def run_turn(self, request: TurnRequest) -> TurnResult:
         body: dict[str, Any] = {

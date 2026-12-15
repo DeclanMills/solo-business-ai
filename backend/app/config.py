@@ -122,6 +122,7 @@ class Settings(BaseSettings):
     openai_web_search_cost_per_call_usd: Decimal = Field(
         Decimal("0.025000"), ge=0, le=5
     )
+    openai_timeout_seconds: float = Field(240.0, ge=10.0, le=600.0)
     openai_input_cost_per_1m_usd: Decimal = Field(Decimal("2.50"), ge=0, le=500)
     openai_output_cost_per_1m_usd: Decimal = Field(Decimal("10.00"), ge=0, le=500)
 
