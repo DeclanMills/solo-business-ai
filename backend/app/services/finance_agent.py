@@ -196,7 +196,7 @@ def _alerts(
             add("critical", "portfolio_monthly_cap_reached", f"Portfolio monthly AI cap ${_m(cap)} reached.")
         elif used >= settings.finance_budget_warning_pct:
             add("warning", "portfolio_monthly_cap_high", f"Portfolio has used {used}% of its ${_m(cap)} monthly AI cap.")
-    if portfolio_today_usd is not None:
+    if portfolio_today_usd is not None and settings.daily_ai_cost_limit_usd > 0:
         cap = settings.daily_ai_cost_limit_usd
         if portfolio_today_usd >= cap:
             add("critical", "portfolio_daily_cap_reached", f"Portfolio daily AI cap ${_m(cap)} reached today.")

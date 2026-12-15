@@ -188,8 +188,8 @@ class Settings(BaseSettings):
     # --- Portfolio-wide AI spending caps & orchestration (Milestone 8) -----
     # Estimated AI usage across ALL businesses (ai_usage_costs, UTC windows).
     # The worker refuses to start a task whose cost limit would push the
-    # estimated spend past either cap.
-    daily_ai_cost_limit_usd: Decimal = Field(Decimal("2.00"), gt=0, le=1000)
+    # estimated spend past an active cap. 0 disables the daily cap.
+    daily_ai_cost_limit_usd: Decimal = Field(Decimal("0"), ge=0, le=1000)
     monthly_ai_cost_limit_usd: Decimal = Field(Decimal("20.00"), gt=0, le=10000)
     # Loop prevention: maximum hand-over chain length from the root task, and
     # maximum agent-created tasks per business per UTC day.

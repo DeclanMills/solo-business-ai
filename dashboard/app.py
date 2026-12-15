@@ -938,11 +938,16 @@ def _page_orchestrator(client: DashboardApiClient) -> None:
         st.error(exc.detail)
         return
 
+    daily_help = (
+        f"Daily cap ${status['daily_limit_usd']} · remaining ${status['daily_remaining_usd']}"
+        if float(status["daily_limit_usd"]) > 0
+        else f"No daily cap (monthly remaining ${status['monthly_remaining_usd']})"
+    )
     c1, c2, c3 = st.columns(3)
     c1.metric(
         "Estimated AI spend today (USD)",
         f"${status['spent_today_usd']}",
-        help=f"Daily cap ${status['daily_limit_usd']} · remaining ${status['daily_remaining_usd']}",
+        help=daily_help,
     )
     c2.metric(
         "Estimated AI spend this month (USD)",

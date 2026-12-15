@@ -410,6 +410,29 @@ def test_daily_and_monthly_spend_caps_block_new_tasks(
     app.state.engine.dispose()
 
 
+def test_zero_daily_cap_disables_daily_limit_but_keeps_monthly_cap(
+    migrated_db, tmp_path, owner_headers
+):
+    settings = _settings(
+        migrated_db,
+        tmp_path / "d",
+        daily_ai_cost_limit_usd=Decimal("0"),
+        monthly_ai_cost_limit_usd=Decimal("10.00"),
+    )
+    app = create_app(settings)
+    with TestClient(app) as tc:
+        _clear_stop(tc, owner_headers)
+        biz = _business(tc, owner_headers, "no-daily-cap")
+        task = _task(tc, owner_headers, biz["id"], cost_limit_usd="0.50")
+        _seed_ai_cost(app, biz["id"], task["id"], "5.000000", datetime.now(timezone.utc))
+
+        result = _tick(tc, owner_headers)
+        assert result["status"] == "ran"
+        status = tc.get("/api/v1/orchestrator/status", headers=owner_headers).json()
+        assert Decimal(status["daily_limit_usd"]) == Decimal("0")
+    app.state.engine.dispose()
+
+
 def test_spend_cap_ignores_costs_outside_window(migrated_db, tmp_path, owner_headers):
     settings = _settings(migrated_db, tmp_path / "d", daily_ai_cost_limit_usd=Decimal("1.00"))
     app = create_app(settings)

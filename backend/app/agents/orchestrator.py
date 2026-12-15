@@ -86,6 +86,8 @@ class SpendStatus:
 
     @property
     def daily_remaining_usd(self) -> Decimal:
+        if self.daily_limit_usd <= 0:
+            return self.monthly_remaining_usd
         return max(Decimal("0"), self.daily_limit_usd - self.spent_today_usd)
 
     @property
@@ -93,7 +95,8 @@ class SpendStatus:
         return max(Decimal("0"), self.monthly_limit_usd - self.spent_month_usd)
 
     def can_afford(self, amount: Decimal) -> bool:
-        return amount <= self.daily_remaining_usd and amount <= self.monthly_remaining_usd
+        daily_ok = self.daily_limit_usd <= 0 or amount <= self.daily_remaining_usd
+        return daily_ok and amount <= self.monthly_remaining_usd
 
 
 def _day_and_month_start(now: datetime) -> tuple[datetime, datetime]:

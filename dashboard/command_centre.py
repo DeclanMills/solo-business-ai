@@ -176,8 +176,11 @@ def _render(client: DashboardApiClient) -> None:
         (s1, "Est. AI spend today", sysd["spent_today_usd"], sysd["daily_limit_usd"]),
         (s2, "Est. AI spend this month", sysd["spent_month_usd"], sysd["monthly_limit_usd"]),
     ):
-        ratio = float(spent) / float(cap) if float(cap) > 0 else 0.0
-        col.progress(min(ratio, 1.0), text=f"{label}: {_usd(spent)} of ${float(cap):.2f} cap ({ratio * 100:.1f}%)")
+        if float(cap) > 0:
+            ratio = float(spent) / float(cap)
+            col.progress(min(ratio, 1.0), text=f"{label}: {_usd(spent)} of ${float(cap):.2f} cap ({ratio * 100:.1f}%)")
+        else:
+            col.progress(0.0, text=f"{label}: {_usd(spent)} (no daily cap)")
 
     left, right = st.columns([1, 2.2])
     with left:
