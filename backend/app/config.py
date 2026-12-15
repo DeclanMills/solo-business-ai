@@ -25,6 +25,7 @@ MIN_JWT_SECRET_LENGTH = 32
 
 _OPTIONAL_FIELDS = (
     "auth_jwt_secret",
+    "auth_jwks_url",
     "auth_jwt_issuer",
     "owner_user_id",
     "supabase_url",
@@ -60,8 +61,9 @@ class Settings(BaseSettings):
     database_url: str = "sqlite:///./local_dev.db"
     db_echo: bool = False
 
-    # --- Owner authentication (Supabase-compatible HS256 JWTs) -------------
+    # --- Owner authentication (Supabase-compatible HS256 or JWKS JWTs) -----
     auth_jwt_secret: SecretStr | None = None
+    auth_jwks_url: str | None = None
     auth_jwt_audience: str = "authenticated"
     auth_jwt_issuer: str | None = None
     owner_user_id: UUID | None = None
@@ -147,7 +149,7 @@ class Settings(BaseSettings):
             missing = []
             if backend != "postgresql":
                 missing.append("DATABASE_URL (PostgreSQL)")
-            if self.auth_jwt_secret is None:
+            if self.auth_jwt_secret is None and self.auth_jwks_url is None:
                 missing.append("AUTH_JWT_SECRET")
             if self.owner_user_id is None:
                 missing.append("OWNER_USER_ID")
@@ -161,7 +163,8 @@ class Settings(BaseSettings):
 
     @property
     def owner_auth_configured(self) -> bool:
-        return self.auth_jwt_secret is not None and self.owner_user_id is not None
+        has_verifier = self.auth_jwt_secret is not None or self.auth_jwks_url is not None
+        return has_verifier and self.owner_user_id is not None
 
 
 @lru_cache

@@ -12,6 +12,7 @@ from fastapi import FastAPI
 
 from app import __version__
 from app.api.v1 import router as v1_router
+from app.auth.middleware import SupabaseJWTMiddleware
 from app.config import Settings, get_settings
 from app.db.session import create_db_engine, create_session_factory
 
@@ -39,5 +40,6 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     app.state.settings = settings
     app.state.engine = engine
     app.state.session_factory = create_session_factory(engine)
+    app.add_middleware(SupabaseJWTMiddleware)
     app.include_router(v1_router)
     return app

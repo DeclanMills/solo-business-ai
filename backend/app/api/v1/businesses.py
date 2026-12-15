@@ -17,7 +17,11 @@ from app.api.deps import get_db
 from app.auth.owner import Owner, require_owner
 from app.db.models import Business
 from app.services import businesses as business_service
-from app.services.businesses import BusinessNotFoundError, DuplicateBusinessSlugError
+from app.services.businesses import (
+    BusinessArchivedError,
+    BusinessNotFoundError,
+    DuplicateBusinessSlugError,
+)
 
 router = APIRouter(prefix="/businesses", tags=["businesses"])
 
@@ -40,6 +44,16 @@ CurrencyCode = Annotated[
 MoneyAmount = Annotated[
     Decimal, Field(ge=Decimal("0.00"), max_digits=14, decimal_places=2)
 ]
+
+
+Reason = Annotated[
+    str, StringConstraints(strip_whitespace=True, min_length=10, max_length=1000)
+]
+
+
+class BusinessLifecycleChange(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    reason: Reason
 
 
 class BusinessCreate(BaseModel):
@@ -138,7 +152,7 @@ def update_business(
     changes = body.model_dump(exclude_unset=True)
     if not changes:
         raise HTTPException(
-            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
             detail="At least one field must be provided to update.",
         )
     try:
@@ -149,4 +163,44 @@ def update_business(
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND, detail="Business not found."
         ) from None
+    return _to_response(biz)
+
+
+@router.post("/{business_id}/pause", response_model=BusinessResponse)
+def pause_business(
+    business_id: UUID,
+    body: BusinessLifecycleChange,
+    owner: Owner = Depends(require_owner),
+    db: Session = Depends(get_db),
+) -> BusinessResponse:
+    try:
+        biz = business_service.pause_business(
+            db, owner=owner, business_id=business_id, reason=body.reason
+        )
+    except BusinessNotFoundError:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND, detail="Business not found."
+        ) from None
+    except BusinessArchivedError as exc:
+        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(exc)) from None
+    return _to_response(biz)
+
+
+@router.post("/{business_id}/resume", response_model=BusinessResponse)
+def resume_business(
+    business_id: UUID,
+    body: BusinessLifecycleChange,
+    owner: Owner = Depends(require_owner),
+    db: Session = Depends(get_db),
+) -> BusinessResponse:
+    try:
+        biz = business_service.resume_business(
+            db, owner=owner, business_id=business_id, reason=body.reason
+        )
+    except BusinessNotFoundError:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND, detail="Business not found."
+        ) from None
+    except BusinessArchivedError as exc:
+        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(exc)) from None
     return _to_response(biz)

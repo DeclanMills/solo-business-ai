@@ -7,6 +7,21 @@ SECRET = "s" * 40
 OWNER = "11111111-1111-4111-8111-111111111111"
 
 
+@pytest.fixture(autouse=True)
+def _clean_env(monkeypatch):
+    for key in (
+        "AUTH_JWT_SECRET",
+        "AUTH_JWKS_URL",
+        "AUTH_JWT_ISSUER",
+        "OWNER_USER_ID",
+        "DATABASE_URL",
+        "OPENAI_API_KEY",
+        "SUPABASE_SERVICE_ROLE_KEY",
+        "LANGFUSE_SECRET_KEY",
+    ):
+        monkeypatch.delenv(key, raising=False)
+
+
 def build(**values) -> Settings:
     return Settings(_env_file=None, **values)
 

@@ -52,6 +52,10 @@ class DuplicateBusinessSlugError(ValueError):
     pass
 
 
+class BusinessArchivedError(ValueError):
+    pass
+
+
 @dataclass(frozen=True)
 class ActualFinancialSummary:
     revenue_by_currency: dict[str, Decimal]
@@ -254,6 +258,64 @@ def update_business(
             )
             session.commit()
     except BusinessNotFoundError:
+        session.rollback()
+        raise
+    except Exception:
+        session.rollback()
+        raise
+    return business
+
+
+def pause_business(
+    session: Session, *, owner: Owner, business_id: UUID, reason: str
+) -> Business:
+    return _set_pause_state(session, owner=owner, business_id=business_id, pause=True, reason=reason)
+
+
+def resume_business(
+    session: Session, *, owner: Owner, business_id: UUID, reason: str
+) -> Business:
+    return _set_pause_state(session, owner=owner, business_id=business_id, pause=False, reason=reason)
+
+
+def _set_pause_state(
+    session: Session, *, owner: Owner, business_id: UUID, pause: bool, reason: str
+) -> Business:
+    now = datetime.now(timezone.utc)
+    try:
+        with owner_portfolio_scope(session, owner=owner):
+            business = session.execute(
+                select(Business).where(Business.id == business_id)
+            ).scalar_one_or_none()
+            if business is None:
+                raise BusinessNotFoundError(f"Business {business_id} not found.")
+            if business.status == "archived":
+                raise BusinessArchivedError(
+                    f"Business '{business.slug}' is archived and cannot be "
+                    f"{'paused' if pause else 'resumed'}."
+                )
+
+            previous_status = business.status
+            business.status = "paused" if pause else "active"
+            business.updated_at = now
+            session.add(
+                AuditLog(
+                    business_id=business.id,
+                    actor_type="owner",
+                    actor_id=owner.user_id,
+                    event_type="business.paused" if pause else "business.resumed",
+                    target_type="business",
+                    target_id=str(business.id),
+                    details={
+                        "reason": reason,
+                        "previous_status": previous_status,
+                        "new_status": business.status,
+                    },
+                    created_at=now,
+                )
+            )
+            session.commit()
+    except (BusinessNotFoundError, BusinessArchivedError):
         session.rollback()
         raise
     except Exception:

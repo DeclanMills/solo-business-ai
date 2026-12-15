@@ -40,6 +40,7 @@ TASK_STATUSES = (
     "cancelled",
 )
 APPROVAL_STATUSES = ("pending", "approved", "rejected", "expired")
+APPROVAL_EXECUTION_STATUSES = ("not_executed", "executed", "blocked", "failed")
 FINANCIAL_ENTRY_TYPES = ("revenue", "expense")
 FINANCIAL_ENTRY_SOURCES = ("manual", "import")
 
@@ -188,6 +189,12 @@ class Approval(Base):
     decided_by: Mapped[str | None] = mapped_column(sa.String(255))
     decision_reason: Mapped[str | None] = mapped_column(sa.Text)
     decided_at: Mapped[datetime | None] = mapped_column(sa.DateTime(timezone=True))
+    idempotency_key: Mapped[str | None] = mapped_column(sa.String(128))
+    execution_status: Mapped[str] = mapped_column(
+        sa.String(32), nullable=False, default="not_executed", server_default="not_executed"
+    )
+    executed_at: Mapped[datetime | None] = mapped_column(sa.DateTime(timezone=True))
+    execution_result: Mapped[dict[str, Any] | None] = mapped_column(JSONType)
     created_at: Mapped[datetime] = mapped_column(
         sa.DateTime(timezone=True), nullable=False, server_default=sa.func.now(), index=True
     )

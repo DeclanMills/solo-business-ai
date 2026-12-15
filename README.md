@@ -3,8 +3,8 @@
 A central management platform for a portfolio of small businesses run with
 the help of AI agents.
 
-**Current status: Milestone 2, business schema, Row-Level Security, and business isolation.**
-It builds on Milestone 1 (FastAPI backend, configuration, migrations, health endpoint, owner-only global emergency stop with append-only audit logs, Docker setup) by adding the core business tables, fixed-precision decimal financial storage, PostgreSQL Row-Level Security, an owner-only Business API, and an explicitly authorised owner-level portfolio overview.
+**Current status: Milestone 3, core backend API and approval governance.**
+It builds on Milestones 1 and 2 by adding Supabase JWT verification middleware, business-scoped permission and pause guards, per-business pause/resume, REST APIs for products, tasks, approval inbox (approve/reject/idempotent execute with emergency-stop and pause gates), actual finance ledger, and estimated AI usage rollups.
 
 This milestone does not include AI agents, OpenAI SDK, Langfuse, external integrations, or a Streamlit dashboard. Those come in later milestones.
 
@@ -170,7 +170,7 @@ from scratch using the real migrations.
 
 ---
 
-## API (Milestones 1 & 2)
+## API (Milestones 1, 2 & 3)
 
 | Method | Path | Auth | Purpose |
 |---|---|---|---|
@@ -182,6 +182,19 @@ from scratch using the real migrations.
 | GET | `/api/v1/businesses` | owner | List businesses (optional `?status=...`; empty list when none exist) |
 | GET | `/api/v1/businesses/{business_id}` | owner | Fetch one business |
 | PATCH | `/api/v1/businesses/{business_id}` | owner | Update or archive (`status: "archived"`) a business (audited atomically) |
+| POST | `/api/v1/businesses/{business_id}/pause` | owner | Pause a business (requires reason; blocks operational writes and approval execution) |
+| POST | `/api/v1/businesses/{business_id}/resume` | owner | Resume a paused business (requires reason) |
+| POST / GET / PATCH | `/api/v1/businesses/{business_id}/products` | owner | Create, list, fetch, and update business-scoped products |
+| POST / GET / PATCH | `/api/v1/businesses/{business_id}/tasks` | owner | Create (blocked while paused), list, fetch, and update/cancel tasks |
+| GET | `/api/v1/approvals` | owner | Owner approval inbox across all businesses (`?status=`, `?business_id=`) |
+| POST / GET | `/api/v1/businesses/{business_id}/approvals` | owner | Request (idempotent via `idempotency_key`, blocked while paused) or fetch an approval |
+| POST | `/api/v1/approvals/{approval_id}/approve` | owner | Approve a pending request (requires reason, idempotent) |
+| POST | `/api/v1/approvals/{approval_id}/reject` | owner | Reject a pending request (requires reason) |
+| POST | `/api/v1/approvals/{approval_id}/execute` | owner | Idempotent execution gated by approval status, global emergency stop, business pause, and capability lock |
+| POST / GET | `/api/v1/businesses/{business_id}/finance/entries` | owner | Record and list actual revenue/expenses (fixed-precision decimal) |
+| GET | `/api/v1/businesses/{business_id}/finance/summary` | owner | Per-currency actual revenue/expense/net summary |
+| POST / GET | `/api/v1/businesses/{business_id}/ai-usage` & `/rollup` | owner | Record estimated AI usage costs and view per-business rollup |
+| GET | `/api/v1/portfolio/ai-usage/rollup` | owner | Owner-level portfolio estimated AI usage rollup |
 | GET | `/api/v1/portfolio/overview` | owner | Explicitly authorised owner-level portfolio view across all businesses |
 
 ---

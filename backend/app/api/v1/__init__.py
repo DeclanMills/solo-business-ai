@@ -1,9 +1,13 @@
 from fastapi import APIRouter
 
-from app.api.v1 import businesses, health, portfolio, system
+from app.api.v1 import approvals, businesses, finance, health, portfolio, products, system, tasks
 
 router = APIRouter(prefix="/api/v1")
 router.include_router(health.router)
 router.include_router(system.router)
 router.include_router(businesses.router)
+router.include_router(products.router)
+router.include_router(tasks.router)
+router.include_router(approvals.router)
+router.include_router(finance.router)
 router.include_router(portfolio.router)
