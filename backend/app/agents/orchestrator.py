@@ -265,7 +265,130 @@ class TickResult:
     run_status: str | None = None
     created_task_ids: list[UUID] = field(default_factory=list)
     cancelled_task_ids: list[UUID] = field(default_factory=list)
+    recovered_task_ids: list[UUID] = field(default_factory=list)
     approval_id: UUID | None = None
+
+
+def _as_utc(dt: datetime) -> datetime:
+    return dt if dt.tzinfo is not None else dt.replace(tzinfo=timezone.utc)
+
+
+def stuck_task_timeout_seconds(task: Task, settings: Settings) -> int:
+    """Maximum seconds a claimed/running task may stay in-flight before recovery."""
+    base = task.timeout_seconds or settings.default_task_timeout_seconds
+    return int(base) + settings.stuck_task_grace_seconds
+
+
+def recover_stuck_tasks(
+    session: Session,
+    settings: Settings,
+    *,
+    owner: Owner,
+    business_id: UUID | None = None,
+    now: datetime | None = None,
+) -> list[UUID]:
+    """Detect and recover tasks left in ``claimed``/``running`` by a crashed worker.
+
+    Any in-flight task whose elapsed time (from its open ``AgentRun.started_at``
+    when present, else ``Task.updated_at``) is at least
+    ``task.timeout_seconds + settings.stuck_task_grace_seconds`` is recovered:
+
+    * Open ``AgentRun`` rows (``status == "running"``) are marked
+      ``failed_timeout`` with ``finished_at = now``.
+    * The task is requeued (incrementing ``retry_count``) if
+      ``retry_count < retry_limit``, otherwise marked ``failed``.
+    * An ``AuditLog`` entry is written and the task's budget reservation is
+      released automatically because it is no longer in-flight.
+
+    On PostgreSQL each candidate is locked with ``FOR UPDATE SKIP LOCKED`` so
+    concurrent workers never double-recover the same task.
+    """
+    now = _as_utc(now or datetime.now(timezone.utc))
+    is_pg = session.get_bind().dialect.name == "postgresql"
+
+    with owner_portfolio_scope(session, owner=owner):
+        stmt = (
+            select(Task.id, Task.business_id)
+            .where(Task.status.in_(IN_FLIGHT_TASK_STATUSES))
+            .order_by(Task.updated_at.asc(), Task.id.asc())
+        )
+        if business_id is not None:
+            stmt = stmt.where(Task.business_id == business_id)
+        candidates = session.execute(stmt).all()
+
+    recovered: list[UUID] = []
+    for task_id, biz_id in candidates:
+        with business_scope(session, biz_id) as scoped:
+            row_stmt = scoped.select(Task).where(Task.id == task_id)
+            if is_pg:
+                row_stmt = row_stmt.with_for_update(skip_locked=True)
+            row = session.execute(row_stmt).scalar_one_or_none()
+            if row is None or row.status not in IN_FLIGHT_TASK_STATUSES:
+                if is_pg:
+                    session.rollback()
+                continue
+
+            open_runs = list(
+                session.execute(
+                    scoped.select(AgentRun)
+                    .where(AgentRun.task_id == row.id, AgentRun.status == "running")
+                    .order_by(AgentRun.started_at.asc())
+                )
+                .scalars()
+                .all()
+            )
+            ref_time = (
+                max(_as_utc(r.started_at) for r in open_runs)
+                if open_runs
+                else _as_utc(row.updated_at)
+            )
+            threshold = stuck_task_timeout_seconds(row, settings)
+            elapsed = (now - ref_time).total_seconds()
+            if elapsed < threshold:
+                if is_pg:
+                    session.rollback()
+                continue
+
+            previous_status = row.status
+            for open_run in open_runs:
+                open_run.status = "failed_timeout"
+                open_run.error_message = (
+                    f"Abandoned run recovered after {int(elapsed)}s "
+                    f"(threshold {threshold}s); worker likely crashed mid-run."
+                )
+                open_run.finished_at = now
+
+            will_retry = row.retry_count < row.retry_limit
+            if will_retry:
+                row.retry_count += 1
+                row.status = "queued"
+                event_type = "task.recovered_requeued"
+            else:
+                row.status = "failed"
+                event_type = "task.recovered_failed"
+            row.updated_at = now
+
+            _audit(
+                scoped,
+                business_id=biz_id,
+                event_type=event_type,
+                target_type="task",
+                target_id=str(row.id),
+                details={
+                    "previous_status": previous_status,
+                    "new_status": row.status,
+                    "abandoned_run_ids": [str(r.id) for r in open_runs],
+                    "elapsed_seconds": round(elapsed, 1),
+                    "threshold_seconds": threshold,
+                    "retry_count": row.retry_count,
+                    "retry_limit": row.retry_limit,
+                    "requeued": will_retry,
+                },
+            )
+            session.commit()
+        recovered.append(task_id)
+
+    return recovered
 
 
 def resolve_task_role(task: Task) -> str | None:
@@ -854,12 +977,16 @@ def run_orchestrator_tick(
     model_client: AgentModelClient | None = None,
     image_client: ImageClient | None = None,
     business_id: UUID | None = None,
+    now: datetime | None = None,
 ) -> TickResult:
     try:
         emergency_stop.assert_can_claim_task(session, settings)
     except (EmergencyStopActiveError, CapabilityDisabledError) as exc:
         return TickResult(status="blocked", message=str(exc))
 
+    recovered = recover_stuck_tasks(
+        session, settings, owner=owner, business_id=business_id, now=now
+    )
     cancelled = cancel_blocked_dependants(session, owner=owner, business_id=business_id)
 
     is_pg = session.get_bind().dialect.name == "postgresql"
@@ -882,9 +1009,18 @@ def run_orchestrator_tick(
                 task_id=blocked.task_id,
                 agent_role=blocked.agent_role,
                 cancelled_task_ids=cancelled,
+                recovered_task_ids=recovered,
             )
+        idle_msg = (
+            f"Recovered {len(recovered)} stuck task(s); no runnable tasks."
+            if recovered
+            else "No runnable tasks."
+        )
         return TickResult(
-            status="idle", message="No runnable tasks.", cancelled_task_ids=cancelled
+            status="idle",
+            message=idle_msg,
+            cancelled_task_ids=cancelled,
+            recovered_task_ids=recovered,
         )
 
     biz_id, task_id = task.business_id, task.id
@@ -910,6 +1046,7 @@ def run_orchestrator_tick(
             business_id=biz_id,
             task_id=task_id,
             cancelled_task_ids=cancelled,
+            recovered_task_ids=recovered,
         )
 
     cost_limit = task_cost_limit(task, settings)
@@ -928,14 +1065,15 @@ def run_orchestrator_tick(
             task_id=task_id,
             agent_role=role,
             cancelled_task_ids=cancelled,
+            recovered_task_ids=recovered,
         )
 
-    now = datetime.now(timezone.utc)
+    now_claim = datetime.now(timezone.utc)
     with business_scope(session, biz_id) as scoped:
         row = scoped.get(Task, task_id)
         assert row is not None
         row.status = "claimed"
-        row.updated_at = now
+        row.updated_at = now_claim
         _audit(
             scoped,
             business_id=biz_id,
@@ -977,6 +1115,7 @@ def run_orchestrator_tick(
             task_id=task_id,
             agent_role=role,
             cancelled_task_ids=cancelled,
+            recovered_task_ids=recovered,
         )
 
     with business_scope(session, biz_id) as scoped:
@@ -995,6 +1134,7 @@ def run_orchestrator_tick(
         run_status=run.status,
         created_task_ids=created_ids,
         cancelled_task_ids=cancelled,
+        recovered_task_ids=recovered,
         approval_id=approval_id,
     )
 

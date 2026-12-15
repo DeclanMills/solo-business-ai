@@ -71,6 +71,7 @@ def test_default_task_limits_are_valid():
     assert s.default_task_max_turns >= 1
     assert s.default_task_timeout_seconds >= 10
     assert s.default_task_retry_limit >= 0
+    assert s.stuck_task_grace_seconds >= 0
 
 
 @pytest.mark.parametrize(
@@ -80,6 +81,7 @@ def test_default_task_limits_are_valid():
         ("default_task_max_turns", 0),
         ("default_task_timeout_seconds", 1),
         ("default_task_retry_limit", -1),
+        ("stuck_task_grace_seconds", -1),
     ],
 )
 def test_invalid_task_limits_are_rejected(field, value):

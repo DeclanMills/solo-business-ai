@@ -48,6 +48,7 @@ class TickResponse(BaseModel):
     run_status: str | None
     created_task_ids: list[UUID]
     cancelled_task_ids: list[UUID]
+    recovered_task_ids: list[UUID] = []
     approval_id: UUID | None
 
 

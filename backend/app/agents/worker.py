@@ -122,9 +122,10 @@ def main(argv: list[str] | None = None) -> int:
         signal.signal(signal.SIGTERM, _request_stop)
 
     logger.info(
-        "Worker started (provider=%s, poll=%ss, daily cap=$%s, monthly cap=$%s, standing auto-handover=%s)",
+        "Worker started (provider=%s, poll=%ss, stuck_grace=%ss, daily cap=$%s, monthly cap=$%s, standing auto-handover=%s)",
         settings.agent_provider,
         settings.worker_poll_interval_seconds,
+        settings.stuck_task_grace_seconds,
         settings.daily_ai_cost_limit_usd,
         settings.monthly_ai_cost_limit_usd,
         settings.standing_auto_handover_enabled,

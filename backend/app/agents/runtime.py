@@ -329,6 +329,7 @@ def execute_task(
         # Checkpoint 2: Per-business pause / archive (fresh DB read)
         with business_scope(session, business_id):
             biz_status = _fresh_business_status(session, business_id)
+        session.rollback()  # never hold an idle-in-transaction snapshot across model calls
         if biz_status in ("paused", "archived"):
             return _finish_run(
                 session,
@@ -416,8 +417,13 @@ def execute_task(
 
         # Record estimated AI usage cost strictly in ai_usage_costs (never financial_entries)
         turn_now = datetime.now(timezone.utc)
+        abandoned = False
         with business_scope(session, business_id) as scoped:
-            run_row = scoped.get(AgentRun, run.id)
+            run_row = session.execute(
+                scoped.select(AgentRun)
+                .where(AgentRun.id == run.id)
+                .execution_options(populate_existing=True)
+            ).scalar_one_or_none()
             assert run_row is not None
             run_row.turns_used += 1
             run_row.total_input_tokens += turn_result.input_tokens
@@ -425,7 +431,6 @@ def execute_task(
             run_row.total_estimated_cost_usd = _q_cost(
                 run_row.total_estimated_cost_usd + turn_cost
             )
-            run_row.output_summary = turn_result.output_text
             if agent_role not in DETERMINISTIC_ROLES:
                 scoped.add(
                     AIUsageCost(
@@ -440,8 +445,19 @@ def execute_task(
                         recorded_at=turn_now,
                     )
                 )
+            if run_row.status != "running":
+                # Another worker already recovered this run after a timeout;
+                # keep the recorded spend accurate without clobbering state.
+                abandoned = True
+                abandoned_status = run_row.status
+            else:
+                run_row.output_summary = turn_result.output_text
             accumulated_cost = run_row.total_estimated_cost_usd
             session.commit()
+
+        if abandoned:
+            active_tracer.finish_trace(trace_id=trace_id, status=abandoned_status)
+            return run_row
 
         previous_summary = turn_result.output_text
 
@@ -626,9 +642,16 @@ def _finish_run(
 ) -> AgentRun:
     now = datetime.now(timezone.utc)
     with business_scope(session, business_id) as scoped:
-        run_row = scoped.get(AgentRun, run_id)
+        run_row = session.execute(
+            scoped.select(AgentRun)
+            .where(AgentRun.id == run_id)
+            .execution_options(populate_existing=True)
+        ).scalar_one_or_none()
         task_row = scoped.get(Task, task_id)
         assert run_row is not None and task_row is not None
+        if run_row.status != "running":
+            # Already recovered/abandoned by another worker; do not clobber task state.
+            return run_row
         run_row.status = run_status
         run_row.error_message = error_message
         run_row.finished_at = now
@@ -780,9 +803,16 @@ def _handle_transient_error(
 ) -> AgentRun:
     now = datetime.now(timezone.utc)
     with business_scope(session, business_id) as scoped:
-        run_row = scoped.get(AgentRun, run_id)
+        run_row = session.execute(
+            scoped.select(AgentRun)
+            .where(AgentRun.id == run_id)
+            .execution_options(populate_existing=True)
+        ).scalar_one_or_none()
         task_row = scoped.get(Task, task_id)
         assert run_row is not None and task_row is not None
+        if run_row.status != "running":
+            # Already recovered/abandoned by another worker; do not clobber task state.
+            return run_row
         run_row.status = "failed_error"
         run_row.error_message = error_message
         run_row.finished_at = now

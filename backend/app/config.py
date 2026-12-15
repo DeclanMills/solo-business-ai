@@ -186,6 +186,9 @@ class Settings(BaseSettings):
     max_agent_tasks_per_business_per_day: int = Field(20, ge=1, le=500)
     max_assignments_per_decision: int = Field(5, ge=1, le=20)
     worker_poll_interval_seconds: int = Field(15, ge=1, le=3600)
+    # Extra grace period added on top of a task's timeout_seconds before a
+    # claimed/running task is treated as abandoned by a crashed worker.
+    stuck_task_grace_seconds: int = Field(60, ge=0, le=3600)
     # Standing permission: when true, the Portfolio Manager's internal task
     # assignments are queued immediately. When false (default) every
     # assignment plan waits in the Approval Inbox first. External publishing
