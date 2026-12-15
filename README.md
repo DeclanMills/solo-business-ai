@@ -262,6 +262,7 @@ The dashboard opens on **AI Command Centre**: a live, auto-refreshing (5–60 s)
 | #4 | Research Agent | Operator |
 | #5 | Product Agent | Operator |
 | #6 | Marketing Agent | Operator (paid ads only via the Approval Inbox) |
+| #7 | Website Agent | Operator (site publishing and domains only via the Approval Inbox) |
 
 It shows system health (emergency stop, execution flag, provider, open tasks, pending approvals, last activity, AI spend vs daily/monthly caps), an org chart coloured by live state (working / awaiting approval / queued / idle / stopped), a ranked leaderboard (queue, 7-day runs, success rate, failures, average duration and turns, tokens, estimated cost today/month), a card per agent with its current tasks, configured model and last output/telemetry, and a recent-activity feed. Data comes from the read-only owner endpoint `GET /api/v1/agents/overview`; every figure is from database rows (no estimates beyond the existing AI cost estimates).
 
@@ -459,6 +460,86 @@ Go-live checklist:
    in test mode must be published again in live mode (Stripe test and live
    objects are separate).
 
+## Business websites & custom domains (Milestone 11)
+
+Every business gets its own themed website built by the **Website Agent**
+(model: `OPENAI_MODEL_WEBSITE`; the offline mock builds one from the same data
+for free). The site is server-rendered by the API, so there is nothing extra to
+deploy.
+
+How it works:
+
+1. When a business's **first product goes live**, the Portfolio Manager queues
+   a Website Agent task. You can also ask for a new design on **Websites →
+   Redesign** (one open task at a time; `MAX_WEBSITE_TASKS_PER_BUSINESS_PER_DAY`, default 3).
+2. The agent returns a strict `website_spec` (brand name, colours, font
+   pairing, home/about/contact copy, legal pages, SEO). It is validated and
+   sanitised: unknown fields, invalid colours and invented social proof
+   (customer counts, ratings, stars, testimonials, "as seen on") are rejected,
+   and all HTML is stripped. Product names, prices and pages come only from
+   **live listings**. Refund, terms and privacy pages are clearly marked as
+   **templates for the owner to review**.
+3. A `publish_website` approval appears in the Approval Inbox. Preview any
+   version (draft, pending, live, old) on the **Websites** page first.
+   Approving publishes it (all approval gates apply, including
+   `EXTERNAL_ACTIONS_ENABLED`); the previous version is kept as `superseded`.
+   **Rejecting keeps the current live site** and turns the new version into a
+   draft you can propose again later.
+4. The site is live at `PUBLIC_BASE_URL/s/<business-slug>` with: home,
+   `/products` (live listings only), `/p/<listing-slug>` with **Buy now**
+   (the same Stripe Checkout), `/about`, `/contact`, `/legal/refunds|terms|privacy`,
+   `/sitemap.xml` and `/robots.txt`. The old `/store/<slug>` links redirect
+   to the product page on the business's site. Stripe success/cancel URLs and
+   download links in buyer emails use the business's own site address.
+5. A paused or archived business shows a "not available" page and checkout
+   is refused. Already-paid download links keep working.
+
+### Custom domains
+
+1. In the dashboard: **Websites → Domains → Add a custom domain** (e.g.
+   `www.yourshop.com`). This creates an `attach_domain` approval and shows
+   the DNS records.
+2. In Railway: API service → Settings → Networking → **Custom Domain** → add
+   the same hostname. Copy the CNAME target Railway shows into
+   `SITE_CNAME_TARGET` (optional; it fills in the dashboard instructions).
+3. At your DNS provider create the CNAME (and any TXT verification record
+   Railway lists). Apex domains need an ALIAS/ANAME/flattened CNAME, or use `www`.
+4. Approve the request in the Approval Inbox, then press **Check DNS / HTTPS**.
+   Once the check reports **live over HTTPS**, the primary domain becomes the
+   site's canonical address and is used for checkout and download links.
+   Until then, buyers keep using `PUBLIC_BASE_URL/s/<slug>`.
+5. Requests on a custom domain can reach only that business's site; the
+   owner API, other businesses and unknown hostnames return 404. Removing a
+   domain (no approval needed) stops routing immediately.
+
+Windows PowerShell (one command per line), after pulling this milestone:
+
+```powershell
+cd solo-business-ai\backend
+.\.venv\Scripts\Activate.ps1
+alembic upgrade head
+python -m pytest -q
+uvicorn app.main:create_app --factory --port 8000
+```
+
+In a second PowerShell window, run the worker so the Website Agent picks up its task:
+
+```powershell
+cd solo-business-ai\backend
+.\.venv\Scripts\Activate.ps1
+python -m app.agents.worker
+```
+
+To check every attached domain (read-only; domain problems are warnings, not failures):
+
+```powershell
+cd solo-business-ai\backend
+python -m app.cli.preflight
+```
+
+On Supabase, re-run `deploy/supabase_setup.sql` after deploying this
+milestone so `solo_app` gets access to the new website tables.
+
 ## Running locally with Docker
 
 ```bash
@@ -493,7 +574,7 @@ from scratch using the real migrations.
 
 ---
 
-## API (Milestones 1–10, main endpoints)
+## API (Milestones 1–11, main endpoints)
 
 | Method | Path | Auth | Purpose |
 |---|---|---|---|
@@ -537,6 +618,13 @@ from scratch using the real migrations.
 | POST | `/store/{slug}/checkout` | public | Creates a Stripe Checkout Session (blocked by stop/pause/locks) |
 | POST | `/webhooks/stripe` | Stripe signature | Orders, fees and refunds from verified events only |
 | GET | `/d/{token}`, `/d/{token}/{deliverable_id}` | download token | Buyer download page; redirects to a short-lived signed URL |
+| GET | `/api/v1/businesses/{business_id}/website` | owner | Live version/URL, versions, domains, open Website Agent task |
+| GET | `/api/v1/businesses/{business_id}/website/versions/{version_id}/preview?page=` | owner | Rendered HTML preview of any version |
+| POST | `/api/v1/businesses/{business_id}/website/redesign` | owner | Queue a Website Agent redesign task |
+| POST | `/api/v1/businesses/{business_id}/website/versions/{version_id}/propose` | owner | Re-propose a draft (creates `publish_website` approval) |
+| POST / DELETE | `/api/v1/businesses/{business_id}/website/domains[/{domain_id}]` | owner | Request a domain (`attach_domain` approval) / remove it |
+| GET / POST | `/api/v1/businesses/{business_id}/website/domains/{domain_id}/dns` & `/check` | owner | DNS instructions / read-only DNS + HTTPS check |
+| GET | `/s/{business_slug}/...` and custom domains | public | Business website, product pages, checkout, sitemap, robots, downloads |
 
 ---
 

@@ -3,7 +3,7 @@
 Model names are NEVER hardcoded — they are resolved from ``Settings``
 environment variables (``OPENAI_MODEL_PORTFOLIO_MANAGER``,
 ``OPENAI_MODEL_RESEARCH``, ``OPENAI_MODEL_PRODUCT``, ``OPENAI_MODEL_MARKETING``,
-``OPENAI_MODEL_GROWTH``). The Finance Agent is deterministic and uses no model.
+``OPENAI_MODEL_GROWTH``, ``OPENAI_MODEL_WEBSITE``). The Finance Agent is deterministic and uses no model.
 """
 
 from dataclasses import dataclass, field
@@ -13,7 +13,9 @@ from uuid import UUID
 
 from app.config import Settings
 
-AgentRole = Literal["portfolio_manager", "research", "product", "marketing", "growth", "finance"]
+AgentRole = Literal[
+    "portfolio_manager", "research", "product", "marketing", "growth", "finance", "website"
+]
 AGENT_ROLE_VALUES: tuple[str, ...] = (
     "portfolio_manager",
     "research",
@@ -21,6 +23,7 @@ AGENT_ROLE_VALUES: tuple[str, ...] = (
     "marketing",
     "growth",
     "finance",
+    "website",
 )
 # Roles that never call an LLM: computed deterministically from the database.
 DETERMINISTIC_ROLES: tuple[str, ...] = ("finance",)
@@ -31,6 +34,7 @@ _ROLE_TO_SETTING = {
     "product": "openai_model_product",
     "marketing": "openai_model_marketing",
     "growth": "openai_model_growth",
+    "website": "openai_model_website",
 }
 
 
@@ -98,6 +102,8 @@ class TurnResult:
     proposed_approval: ProposedApproval | None = None
     web_search_calls: int = 0
     deliverable_request: DeliverableRequest | None = None
+    # Website Agent: the raw ``website_spec`` JSON (validated by the platform).
+    website_spec: dict[str, Any] | None = None
 
 
 class AgentModelClient(Protocol):

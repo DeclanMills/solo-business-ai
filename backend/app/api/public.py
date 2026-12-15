@@ -45,6 +45,13 @@ def store_page(slug: str, db: Session = Depends(get_db), settings: Settings = De
     if found is None:
         return _html(pages.message_page("Not found", "This product does not exist."), 404)
     listing, business = found
+    if listing.status == "live":
+        from app.websites.service import live_site_base
+
+        site_base = live_site_base(db, settings, business.id)
+        if site_base is not None:
+            # Milestone 11: the business has its own live site -> product page there.
+            return RedirectResponse(f"{site_base}/p/{slug}", status_code=302, headers=_NO_STORE)
     can_buy = listing.status == "live" and external_block_reason(db, settings, business) is None
     return _html(pages.listing_page(listing, can_buy=can_buy))
 

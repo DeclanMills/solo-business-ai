@@ -267,6 +267,21 @@ def _record_blocked_execution(
     session.commit()
 
 
+def _queue_initial_website(session: Session, settings, business_id: UUID) -> None:
+    """Milestone 11 (Portfolio Manager rule): first live product -> build the website.
+
+    Never fails the execution that triggered it."""
+    import logging
+
+    from app.websites.service import maybe_queue_initial_website_task
+
+    try:
+        maybe_queue_initial_website_task(session, settings, business_id=business_id)
+    except Exception:  # noqa: BLE001
+        session.rollback()
+        logging.getLogger("solo.approvals").exception("Could not queue the website task for %s", business_id)
+
+
 def execute_approval(
     session: Session,
     *,
@@ -340,8 +355,9 @@ def execute_approval(
         # 6. Execute once and record atomically
         if executor is None:
             from app.storefront.listings import EXECUTORS
+            from app.websites.service import WEBSITE_EXECUTORS
 
-            registered = EXECUTORS.get(approval.action_type)
+            registered = {**EXECUTORS, **WEBSITE_EXECUTORS}.get(approval.action_type)
             if registered is not None:
                 executor = lambda a: registered(session, settings, a)  # noqa: E731
         try:
@@ -390,4 +406,6 @@ def execute_approval(
             )
         )
         session.commit()
+        if approval.action_type == "publish_listing" and settings is not None:
+            _queue_initial_website(session, settings, approval.business_id)
         return ApprovalExecutionOutcome(approval=approval, already_executed=False)

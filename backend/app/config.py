@@ -36,6 +36,7 @@ _OPTIONAL_FIELDS = (
     "openai_model_product",
     "openai_model_marketing",
     "openai_model_growth",
+    "openai_model_website",
     "openai_model_image",
     "langfuse_public_key",
     "langfuse_secret_key",
@@ -46,6 +47,7 @@ _OPTIONAL_FIELDS = (
     "email_from",
     "email_reply_to",
     "public_base_url",
+    "site_cname_target",
 )
 
 STRIPE_KEY_PREFIXES = ("sk_test_", "sk_live_", "rk_test_", "rk_live_")
@@ -115,6 +117,7 @@ class Settings(BaseSettings):
     openai_model_product: str | None = None
     openai_model_marketing: str | None = None
     openai_model_growth: str | None = None
+    openai_model_website: str | None = None
     openai_web_search_enabled: bool = True
     openai_web_search_cost_per_call_usd: Decimal = Field(
         Decimal("0.025000"), ge=0, le=5
@@ -167,6 +170,14 @@ class Settings(BaseSettings):
     download_link_max_downloads: int = Field(10, ge=1, le=1000)
     # Lifetime of each Supabase Storage signed URL handed to a buyer.
     signed_url_ttl_seconds: int = Field(120, ge=10, le=3600)
+
+    # --- Business websites & custom domains (Milestone 11) ----------------
+    # The DNS target the owner points a custom domain at (the CNAME target
+    # Railway shows after adding the domain to the API service). Optional: used
+    # in the dashboard's DNS instructions and the domain status check.
+    site_cname_target: str | None = None
+    # Loop prevention for Website Agent tasks (initial build + redesigns).
+    max_website_tasks_per_business_per_day: int = Field(3, ge=1, le=50)
 
     # --- Default agent task limits (enforced from Milestone 4) -------------
     default_task_cost_limit_usd: Decimal = Field(Decimal("0.50"), gt=0, le=100)

@@ -353,3 +353,41 @@ class DashboardApiClient:
         return self._request(
             "POST", f"/api/v1/businesses/{business_id}/storefront/orders/{order_id}/deliver"
         )
+
+    # --- Business websites & custom domains (Milestone 11) ----------------
+
+    def website_overview(self, business_id: str) -> dict[str, Any]:
+        return self._request("GET", f"/api/v1/businesses/{business_id}/website")
+
+    def website_preview(self, business_id: str, version_id: str, page: str = "home") -> dict[str, Any]:
+        return self._request(
+            "GET",
+            f"/api/v1/businesses/{business_id}/website/versions/{version_id}/preview",
+            params={"page": page},
+        )
+
+    def request_website_redesign(self, business_id: str, notes: str | None = None) -> dict[str, Any]:
+        return self._request(
+            "POST", f"/api/v1/businesses/{business_id}/website/redesign", json_body={"notes": notes or None}
+        )
+
+    def propose_website_version(self, business_id: str, version_id: str) -> dict[str, Any]:
+        return self._request(
+            "POST", f"/api/v1/businesses/{business_id}/website/versions/{version_id}/propose"
+        )
+
+    def add_domain(self, business_id: str, hostname: str, make_primary: bool = True) -> dict[str, Any]:
+        return self._request(
+            "POST",
+            f"/api/v1/businesses/{business_id}/website/domains",
+            json_body={"hostname": hostname, "make_primary": make_primary},
+        )
+
+    def domain_dns(self, business_id: str, domain_id: str) -> dict[str, Any]:
+        return self._request("GET", f"/api/v1/businesses/{business_id}/website/domains/{domain_id}/dns")
+
+    def check_domain(self, business_id: str, domain_id: str) -> dict[str, Any]:
+        return self._request("POST", f"/api/v1/businesses/{business_id}/website/domains/{domain_id}/check")
+
+    def remove_domain(self, business_id: str, domain_id: str) -> dict[str, Any]:
+        return self._request("DELETE", f"/api/v1/businesses/{business_id}/website/domains/{domain_id}")

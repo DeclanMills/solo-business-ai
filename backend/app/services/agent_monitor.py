@@ -47,6 +47,8 @@ AGENT_HIERARCHY: tuple[AgentProfile, ...] = (
                  "Turns approved plans into sellable deliverables and fulfillment blueprints."),
     AgentProfile(6, "marketing", "Marketing Agent", "portfolio_manager",
                  "Listings, SEO, promo copy and preview images; paid ads only via approval."),
+    AgentProfile(7, "website", "Website Agent", "portfolio_manager",
+                 "Designs each business's own website (brand, pages, SEO); publishing via approval."),
 )
 
 ACTIVE_TASK_STATUSES = ("claimed", "running")

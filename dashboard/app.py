@@ -16,6 +16,7 @@ import streamlit as st
 from api_client import ApiClientError, DashboardApiClient, supabase_sign_in
 from command_centre import page_command_centre
 from storefront_page import page_storefront
+from websites_page import page_websites
 
 DEFAULT_API_URL = os.environ.get("API_BASE_URL", "http://127.0.0.1:8000")
 # Optional Supabase email/password sign-in (public anon key only; never the
@@ -101,6 +102,7 @@ def _render_sidebar() -> str:
             "Deliverables",
             "Approval Inbox",
             "Storefront & Orders",
+            "Websites",
             "Finance & AI Costs",
             "Agent Runs",
             "Orchestrator",
@@ -1061,6 +1063,11 @@ def main() -> None:
             biz = _select_business(client, key="storefront_biz")
             if biz is not None:
                 page_storefront(client, biz)
+    elif page == "Websites":
+        if _require_token():
+            biz = _select_business(client, key="websites_biz")
+            if biz is not None:
+                page_websites(client, biz)
     elif page == "Finance & AI Costs":
         _page_finance(client)
     elif page == "Agent Runs":

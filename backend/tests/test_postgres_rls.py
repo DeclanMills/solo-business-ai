@@ -313,3 +313,67 @@ def test_rls_owner_portfolio_scope_sees_all_businesses_under_non_superuser_role(
     # After leaving owner_portfolio_scope, access fails closed again
     assert db_session.execute(text("SELECT count(*) FROM businesses")).scalar_one() == 0
     db_session.rollback()
+
+
+# Tables in the public schema that intentionally do NOT carry Row-Level
+# Security. Every addition here must be justified: these tables are not
+# business- or owner-scoped data.
+#   - alembic_version: migration bookkeeping owned by Alembic.
+#   - system_state: global singleton (e.g. kill switch), read-only for the app role.
+RLS_EXEMPT_TABLES = frozenset({"alembic_version", "system_state"})
+
+
+def test_every_public_table_enforces_row_level_security(app, db_session):
+    """Fail if any table in ``public`` lacks ENABLE + FORCE RLS and a policy.
+
+    Introspects the migrated schema instead of a hardcoded list, so a new
+    table added by a future migration is covered automatically.
+    """
+    url = app.state.settings.database_url
+    if make_url(url).get_backend_name() != "postgresql":
+        pytest.skip("PostgreSQL Row-Level Security tests require PostgreSQL")
+    assert is_safe_test_database_url(url)
+
+    rows = db_session.execute(
+        text(
+            """
+            SELECT c.relname,
+                   c.relrowsecurity,
+                   c.relforcerowsecurity,
+                   (SELECT count(*) FROM pg_policy p WHERE p.polrelid = c.oid) AS policy_count
+            FROM pg_class c
+            JOIN pg_namespace n ON n.oid = c.relnamespace
+            WHERE n.nspname = 'public'
+              AND c.relkind IN ('r', 'p')
+            ORDER BY c.relname
+            """
+        )
+    ).all()
+    db_session.rollback()
+
+    table_names = {row.relname for row in rows}
+    # Sanity check: introspection must actually see the migrated schema.
+    assert {"businesses", *BUSINESS_TABLES, "audit_logs"} <= table_names
+
+    stale_exemptions = RLS_EXEMPT_TABLES - table_names - {"alembic_version"}
+    assert not stale_exemptions, f"RLS allowlist names missing tables: {sorted(stale_exemptions)}"
+
+    problems = []
+    for row in rows:
+        if row.relname in RLS_EXEMPT_TABLES:
+            continue
+        missing = []
+        if not row.relrowsecurity:
+            missing.append("ENABLE ROW LEVEL SECURITY")
+        if not row.relforcerowsecurity:
+            missing.append("FORCE ROW LEVEL SECURITY")
+        if row.policy_count < 1:
+            missing.append("at least one RLS policy")
+        if missing:
+            problems.append(f"{row.relname}: missing {', '.join(missing)}")
+
+    assert not problems, (
+        "Tables in the public schema without full Row-Level Security "
+        "(fix the migration, or add a justified entry to RLS_EXEMPT_TABLES):\n  "
+        + "\n  ".join(problems)
+    )

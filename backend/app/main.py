@@ -12,10 +12,12 @@ from fastapi import FastAPI
 
 from app import __version__
 from app.api.public import router as public_router
+from app.api.site import router as site_router
 from app.api.v1 import router as v1_router
 from app.auth.middleware import SupabaseJWTMiddleware
 from app.config import Settings, get_settings
 from app.db.session import create_db_engine, create_session_factory
+from app.websites.hosting import HostRoutingMiddleware
 
 
 def create_app(settings: Settings | None = None) -> FastAPI:
@@ -45,4 +47,9 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     app.include_router(v1_router)
     # Milestone 10: public storefront pages, Stripe webhook, buyer downloads.
     app.include_router(public_router)
+    # Milestone 11: business websites at /s/<slug> and on custom domains. The
+    # host middleware is added last so it runs first (outermost): requests on a
+    # custom domain are confined to that business's /s/<slug> routes.
+    app.include_router(site_router)
+    app.add_middleware(HostRoutingMiddleware)
     return app

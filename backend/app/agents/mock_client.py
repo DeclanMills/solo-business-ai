@@ -111,6 +111,61 @@ def _mock_growth_output(biz_name: str, request: TurnRequest) -> str:
     )
 
 
+def _mock_website_spec(request: TurnRequest) -> dict:
+    """Deterministic site spec built ONLY from the real business context."""
+    ctx = request.business_context
+    name = (ctx.get("business_name") or "Business")[:80]
+    description = ctx.get("business_description") or ""
+    listings = ctx.get("live_listings") or []
+    titles = [str(item.get("title")) for item in listings if item.get("title")][:5]
+    seed = sum(ord(c) for c in name)
+    palettes = [("#1f4b99", "#f2a541"), ("#2d6a4f", "#e76f51"), ("#5b3a8c", "#2a9d8f"), ("#9b2226", "#0a9396")]
+    primary, accent = palettes[seed % len(palettes)]
+    sections = [
+        {
+            "heading": "What we offer",
+            "body": description or f"[OFFLINE MOCK] Practical products from {name}.",
+            "bullets": titles,
+        },
+        {
+            "heading": "How it works",
+            "body": "Choose a product, pay securely with Stripe, and get your files by email straight away.",
+            "bullets": [],
+        },
+    ]
+    legal_note = "[OFFLINE MOCK TEMPLATE] Plain-language draft for owner review."
+    return {
+        "brand": {
+            "display_name": name,
+            "tagline": (description[:150] if description else f"Products from {name}"),
+            "logo_text": name[:40],
+            "logo_mark": name[:1].upper(),
+            "primary_color": primary,
+            "accent_color": accent,
+            "theme": "light",
+            "font_pairing": "modern_sans",
+            "tone": "clear and practical",
+        },
+        "home": {
+            "hero_headline": name[:120],
+            "hero_subheadline": (description or "[OFFLINE MOCK] Switch AGENT_PROVIDER=openai for real copy.")[:300],
+            "cta_text": "See the products",
+            "sections": sections,
+        },
+        "about": {
+            "heading": f"About {name}"[:120],
+            "body": description or f"[OFFLINE MOCK] {name} is an independent online business.",
+        },
+        "contact_intro": "Questions about an order? Get in touch and we will reply as soon as we can.",
+        "legal": {
+            "refunds": {"heading": "Refund policy", "body": f"{legal_note}\nDescribe when buyers can ask for a refund."},
+            "terms": {"heading": "Terms of sale", "body": f"{legal_note}\nDescribe what the buyer receives and how."},
+            "privacy": {"heading": "Privacy policy", "body": f"{legal_note}\nDescribe what data is collected at checkout."},
+        },
+        "seo": {"meta_description": (description or f"Products from {name}")[:160], "keywords": titles[:10]},
+    }
+
+
 def _mock_product_deliverable(
     text: str, task_title: str, biz_name: str, currency: str
 ) -> DeliverableRequest | None:
@@ -190,7 +245,9 @@ class OfflineMockModelClient:
         biz_name = request.business_context.get("business_name") or "Business"
         currency = request.business_context.get("business_currency") or "GBP"
         text_to_check = f"{request.task_title} {request.task_description or ''}".lower()
-        needs_approval = any(kw in text_to_check for kw in _APPROVAL_TRIGGER_KEYWORDS)
+        needs_approval = request.agent_role != "website" and any(
+            kw in text_to_check for kw in _APPROVAL_TRIGGER_KEYWORDS
+        )
         wants_excel = request.agent_role == "product" and any(
             kw in text_to_check for kw in _EXCEL_DELIVERABLE_KEYWORDS
         )
@@ -213,6 +270,14 @@ class OfflineMockModelClient:
             )
         elif request.agent_role == "growth":
             output = _mock_growth_output(biz_name, request)
+        elif request.agent_role == "website":
+            spec = _mock_website_spec(request)
+            output = (
+                "[OFFLINE MOCK — no live LLM call performed]\n"
+                f"Website design for {biz_name}: '{request.task_title}'.\n"
+                "- Built only from the real business details and live listings in the context.\n\n"
+                "```website_spec\n" + json.dumps(spec, indent=2) + "\n```"
+            )
         elif request.agent_role == "product":
             output = (
                 f"[OFFLINE MOCK — no live LLM call performed]\n"
@@ -303,4 +368,5 @@ class OfflineMockModelClient:
             proposed_approval=proposed,
             web_search_calls=0,
             deliverable_request=deliverable_req,
+            website_spec=_mock_website_spec(request) if request.agent_role == "website" else None,
         )

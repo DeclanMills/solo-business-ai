@@ -12,6 +12,7 @@ Checks (nothing is created, charged, sent or uploaded):
   * Supabase Storage bucket exists and is PRIVATE
   * Resend key valid (GET /domains) and the EMAIL_FROM domain is verified
   * PUBLIC_BASE_URL reachable (GET /api/v1/health)
+  * every attached business domain: DNS resolves and HTTPS serves (GET /robots.txt)
 
 Exit code 0 = all required checks passed.
 """
@@ -155,9 +156,39 @@ def check_public_url(settings: Settings, transport: httpx.BaseTransport | None =
     return [Check("public URL", ok, detail + ("" if ok else " (is the API running?)"), required=False)]
 
 
+def check_domains(settings: Settings, *, resolver=None, transport: httpx.BaseTransport | None = None) -> list[Check]:
+    """Milestone 11: DNS + HTTPS status of every attached custom domain (read-only).
+
+    Reads the public ``website_routes`` table only, so it works under the RLS app role.
+    Domain problems never block go-live (``required=False``)."""
+    from app.websites.domains import check_domain
+
+    try:
+        engine = create_engine(settings.database_url)
+        try:
+            with engine.connect() as conn:
+                hosts = [r[0][5:] for r in conn.execute(
+                    text("SELECT route_key FROM website_routes WHERE route_key LIKE 'host:%' ORDER BY route_key")
+                )]
+        finally:
+            engine.dispose()
+    except Exception as exc:  # noqa: BLE001
+        return [Check("custom domains", False, f"could not list domains ({exc.__class__.__name__})", required=False)]
+    if not hosts:
+        return [Check("custom domains", True, "none attached", required=False)]
+    out = []
+    for host in hosts:
+        res = check_domain(host, resolver=resolver, transport=transport)
+        ok = res["check_status"] == "live"
+        detail = res.get("detail") or res["check_status"]
+        out.append(Check(f"domain {host}", ok, f"{res['check_status']}: {detail}", required=False))
+    return out
+
+
 def run(settings: Settings) -> list[Check]:
     checks: list[Check] = []
-    for fn in (check_config, check_database, check_stripe, check_storage, check_email, check_public_url):
+    for fn in (check_config, check_database, check_stripe, check_storage, check_email, check_public_url,
+               check_domains):
         checks.extend(fn(settings))
     return checks
 

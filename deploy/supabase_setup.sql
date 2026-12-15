@@ -32,7 +32,8 @@ GRANT SELECT, INSERT, UPDATE, DELETE ON
   businesses, products, tasks, approvals, financial_entries, ai_usage_costs,
   agent_runs, deliverables, business_memory,
   storefront_listings, storefront_routes, orders, download_grants,
-  stripe_events, external_actions
+  stripe_events, external_actions,
+  website_versions, business_domains, website_routes
 TO solo_app;
 
 -- Append-only / system tables (triggers also block changes).

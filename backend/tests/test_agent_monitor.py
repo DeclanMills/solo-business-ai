@@ -8,7 +8,7 @@ from app.config import Settings
 from app.main import create_app
 from tests.conftest import JWT_SECRET, OWNER_ID
 
-RANKED = ["portfolio_manager", "finance", "growth", "research", "product", "marketing"]
+RANKED = ["portfolio_manager", "finance", "growth", "research", "product", "marketing", "website"]
 
 
 def _settings(db_url: str, storage_dir: Path) -> Settings:
@@ -37,7 +37,7 @@ def test_overview_empty_state_is_honest(migrated_db, tmp_path, owner_headers):
     with TestClient(app) as tc:
         data = tc.get("/api/v1/agents/overview", headers=owner_headers).json()
         assert [a["role"] for a in data["agents"]] == RANKED
-        assert [a["rank"] for a in data["agents"]] == [1, 2, 3, 4, 5, 6]
+        assert [a["rank"] for a in data["agents"]] == [1, 2, 3, 4, 5, 6, 7]
         assert data["agents"][0]["reports_to"] is None
         assert all(a["reports_to"] == "portfolio_manager" for a in data["agents"][1:])
         # Emergency stop is active by default -> every agent shows stopped.

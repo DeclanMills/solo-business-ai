@@ -9,7 +9,7 @@ WORKDIR /app
 COPY requirements.txt .
 RUN pip install --upgrade pip && pip install -r requirements.txt
 
-COPY api_client.py app.py command_centre.py storefront_page.py ./
+COPY api_client.py app.py command_centre.py storefront_page.py websites_page.py ./
 
 RUN useradd --create-home --uid 10001 appuser
 USER appuser

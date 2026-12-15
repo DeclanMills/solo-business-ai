@@ -13,6 +13,7 @@ from app.api.v1 import (
     storefront,
     system,
     tasks,
+    websites,
 )
 
 router = APIRouter(prefix="/api/v1")
@@ -28,3 +29,4 @@ router.include_router(deliverables.router)
 router.include_router(portfolio.router)
 router.include_router(orchestrator.router)
 router.include_router(storefront.router)
+router.include_router(websites.router)

@@ -46,6 +46,7 @@ from app.db.models import (
     Deliverable,
     FinancialEntry,
     Product,
+    StorefrontListing,
     Task,
 )
 from app.db.scope import business_scope, owner_portfolio_scope
@@ -132,6 +133,20 @@ def _build_business_context(
         "actual_net_by_currency": {k: f"{v:.2f}" for k, v in sorted(net_by_currency.items())},
         "estimated_ai_usage_cost_usd": f"{Decimal(str(ai_total)):.6f}",
         "recent_memory": recent_memory_for_context(scoped, session),
+        "live_listings": [
+            {
+                "title": li.title,
+                "headline": li.headline,
+                "price": str(li.price),
+                "currency": li.currency,
+            }
+            for li in session.execute(
+                scoped.select(StorefrontListing)
+                .where(StorefrontListing.status == "live")
+                .order_by(StorefrontListing.published_at.desc())
+                .limit(20)
+            ).scalars()
+        ],
         "deliverables": [
             {
                 "title": d.title,
@@ -299,6 +314,11 @@ def execute_task(
                 created_at=now,
             )
         )
+        # Capture identifiers before commit: RLS scope ends at commit, so expired
+        # ORM attributes cannot be reloaded outside business_scope (NOBYPASSRLS role).
+        run_id = run.id
+        task_title = task.title
+        task_description = task.description
         session.commit()
 
     # Turn-by-turn execution loop (re-entering business_scope per commit so RLS stays clean)
@@ -315,7 +335,7 @@ def execute_task(
             return _finish_run(
                 session,
                 business_id=business_id,
-                run_id=run.id,
+                run_id=run_id,
                 task_id=task_id,
                 agent_role=agent_role,
                 run_status="halted_emergency_stop",
@@ -334,7 +354,7 @@ def execute_task(
             return _finish_run(
                 session,
                 business_id=business_id,
-                run_id=run.id,
+                run_id=run_id,
                 task_id=task_id,
                 agent_role=agent_role,
                 run_status="halted_business_paused",
@@ -350,7 +370,7 @@ def execute_task(
             return _finish_run(
                 session,
                 business_id=business_id,
-                run_id=run.id,
+                run_id=run_id,
                 task_id=task_id,
                 agent_role=agent_role,
                 run_status="failed_timeout",
@@ -366,7 +386,7 @@ def execute_task(
             return _finish_run(
                 session,
                 business_id=business_id,
-                run_id=run.id,
+                run_id=run_id,
                 task_id=task_id,
                 agent_role=agent_role,
                 run_status="failed_max_turns",
@@ -386,8 +406,8 @@ def execute_task(
                     agent_role=agent_role,
                     model=model_name,
                     turn_number=turn_number,
-                    task_title=task.title,
-                    task_description=task.description,
+                    task_title=task_title,
+                    task_description=task_description,
                     previous_summary=previous_summary,
                     business_context=business_context,
                 )
@@ -396,7 +416,7 @@ def execute_task(
             return _handle_transient_error(
                 session,
                 business_id=business_id,
-                run_id=run.id,
+                run_id=run_id,
                 task_id=task_id,
                 agent_role=agent_role,
                 error_message=str(exc),
@@ -421,7 +441,7 @@ def execute_task(
         with business_scope(session, business_id) as scoped:
             run_row = session.execute(
                 scoped.select(AgentRun)
-                .where(AgentRun.id == run.id)
+                .where(AgentRun.id == run_id)
                 .execution_options(populate_existing=True)
             ).scalar_one_or_none()
             assert run_row is not None
@@ -466,7 +486,7 @@ def execute_task(
             return _finish_run(
                 session,
                 business_id=business_id,
-                run_id=run.id,
+                run_id=run_id,
                 task_id=task_id,
                 agent_role=agent_role,
                 run_status="failed_cost_limit",
@@ -495,7 +515,7 @@ def execute_task(
                     settings,
                     business_id=business_id,
                     task_id=task_id,
-                    run_id=run.id,
+                    run_id=run_id,
                     agent_role=agent_role,
                     trace_id=trace_id,
                     title=dreq.title,
@@ -523,7 +543,7 @@ def execute_task(
                 return _handle_transient_error(
                     session,
                     business_id=business_id,
-                    run_id=run.id,
+                    run_id=run_id,
                     task_id=task_id,
                     agent_role=agent_role,
                     error_message=f"Deliverable request rejected: {exc}"[:1000],
@@ -531,8 +551,37 @@ def execute_task(
                     trace_id=trace_id,
                 )
 
+        # Milestone 11: Website Agent spec -> validated pending version + publish_website approval
+        website_spec: dict | None = None
+        if agent_role == "website" and turn_result.website_spec is not None:
+            from app.websites.service import PUBLISH_WEBSITE_ACTION, WebsiteSpecError, validate_agent_spec
+
+            try:
+                website_spec = validate_agent_spec(turn_result.website_spec)
+            except WebsiteSpecError as exc:
+                return _handle_transient_error(
+                    session,
+                    business_id=business_id,
+                    run_id=run_id,
+                    task_id=task_id,
+                    agent_role=agent_role,
+                    error_message=f"Website spec rejected: {exc}"[:1000],
+                    tracer=active_tracer,
+                    trace_id=trace_id,
+                )
+
         # External action / deliverable governance: NEVER publish directly; create pending approval
         effective_proposal = turn_result.proposed_approval
+        if website_spec is not None:
+            from app.agents.models import ProposedApproval
+            from app.websites.service import publish_summary
+
+            effective_proposal = ProposedApproval(
+                action_type=PUBLISH_WEBSITE_ACTION,
+                summary=publish_summary(None, 0, website_spec).replace(" v0 ", " "),
+                payload={},  # filled with the version id below
+                idempotency_key=f"website-{task_id}-t{turn_number}",
+            )
         if effective_proposal is None and created_deliverables:
             from app.agents.models import ProposedApproval
 
@@ -571,6 +620,15 @@ def execute_task(
                 )
                 scoped.add(approval)
                 session.flush()
+                if website_spec is not None:
+                    from app.websites.service import add_pending_version, publish_summary
+
+                    version = add_pending_version(
+                        session, scoped, business_id=business_id, spec=website_spec,
+                        approval_id=approval.id, task_id=task_id, created_by=f"agent:{agent_role}",
+                    )
+                    approval.payload = {"version_id": str(version.id), "version": version.version}
+                    approval.summary = publish_summary(None, version.version, website_spec)
                 for deliv in created_deliverables:
                     d_row = scoped.get(Deliverable, deliv.id)
                     if d_row is not None:
@@ -588,7 +646,7 @@ def execute_task(
                             "action_type": proposed.action_type,
                             "summary": proposed.summary,
                             "task_id": str(task_id),
-                            "run_id": str(run.id),
+                            "run_id": str(run_id),
                             "deliverable_count": len(created_deliverables),
                         },
                         created_at=appr_now,
@@ -599,7 +657,7 @@ def execute_task(
             return _finish_run(
                 session,
                 business_id=business_id,
-                run_id=run.id,
+                run_id=run_id,
                 task_id=task_id,
                 agent_role=agent_role,
                 run_status="awaiting_approval",
@@ -614,7 +672,7 @@ def execute_task(
             return _finish_run(
                 session,
                 business_id=business_id,
-                run_id=run.id,
+                run_id=run_id,
                 task_id=task_id,
                 agent_role=agent_role,
                 run_status="completed",

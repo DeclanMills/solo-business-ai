@@ -10,7 +10,7 @@ from dataclasses import dataclass, field
 import json
 import re
 
-ASSIGNABLE_ROLES = ("research", "product", "marketing", "growth", "finance")
+ASSIGNABLE_ROLES = ("research", "product", "marketing", "growth", "finance", "website")
 
 _ASSIGNMENTS_BLOCK_RE = re.compile(
     r"```task_assignments\s*(\{.*?\})\s*```",

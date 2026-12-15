@@ -203,7 +203,10 @@ def _after_approval(db: Session, settings: Settings, *, approval, owner: Owner) 
     except Exception:  # noqa: BLE001
         db.rollback()
         log.exception("Could not propose a storefront listing for approval %s", approval.id)
-    if approval.action_type in AUTO_EXECUTE_ACTIONS and settings.external_actions_enabled:
+    from app.websites.service import WEBSITE_EXECUTORS
+
+    auto = AUTO_EXECUTE_ACTIONS | frozenset(WEBSITE_EXECUTORS)
+    if approval.action_type in auto and settings.external_actions_enabled:
         try:
             approval_service.execute_approval(
                 db, owner=owner, approval_id=approval.id, settings=settings
@@ -230,6 +233,11 @@ def reject_request(
     except ApprovalStateError as exc:
         raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(exc)) from None
     _sync_deliverable_status(db, business_id=approval.business_id, approval_id=approval.id, new_status="rejected")
+    # Milestone 11: a rejected website version returns to draft (the live site
+    # is untouched); a rejected domain is marked rejected.
+    from app.websites.service import on_rejected as website_on_rejected
+
+    website_on_rejected(db, approval)
     on_approval_decided(db, approval=approval, decision="rejected", owner=owner)
     return ApprovalResponse.model_validate(approval)
 

@@ -110,14 +110,19 @@ def create_checkout(session: Session, settings: Settings, slug: str) -> str:
     if reason is not None:
         log.warning("Checkout refused for %s: %s", slug, reason)
         raise StorefrontUnavailable("Checkout is temporarily unavailable. Please try again later.")
-    base = settings.public_base_url
+    from app.websites.service import live_site_base
+
+    # Milestone 11: buyers return to the business's own site (custom domain or
+    # its /s/<slug> section) when it has one; otherwise to the legacy page.
+    site_base = live_site_base(session, settings, business.id)
+    product_url = f"{site_base}/p/{slug}" if site_base else f"{settings.public_base_url}/store/{slug}"
     key = f"checkout-{listing.id}-{uuid.uuid4()}"
     metadata = {"business_id": str(business.id), "listing_id": str(listing.id)}
     try:
         cs = get_stripe(settings).create_checkout_session(
             price_id=listing.stripe_price_id,
-            success_url=f"{base}/store/{slug}/thanks?session_id={{CHECKOUT_SESSION_ID}}",
-            cancel_url=f"{base}/store/{slug}",
+            success_url=f"{product_url}/thanks?session_id={{CHECKOUT_SESSION_ID}}",
+            cancel_url=product_url,
             metadata=metadata,
             idempotency_key=key,
         )
@@ -415,7 +420,10 @@ def deliver_order(session: Session, settings: Settings, *, business_id: UUID, or
                               created_at=_now())
         scoped.add(grant)
         session.flush()
-        url = f"{settings.public_base_url}/d/{make_token(business_id, grant.id, secret)}"
+        from app.websites.service import live_site_base
+
+        site_base = live_site_base(session, settings, business_id)
+        url = f"{site_base or settings.public_base_url}/d/{make_token(business_id, grant.id, secret)}"
         subject, body_html, body_text = _email(listing, url, grant.expires_at, grant.max_downloads)
         key = f"delivery-{order.id}-{grant.id}"
         sender = get_email_sender(settings)

@@ -397,7 +397,9 @@ def test_checkout_webhook_books_money_and_delivers_files(client, owner_headers, 
     assert "attachment" in dl.headers["content-disposition"]
     # A file from another listing cannot be fetched with this token.
     assert client.get(f"{link}/{files[1]['id']}").status_code == 404
-    assert client.get(link[:-3] + "abc").status_code == 404
+    # Tamper with the secret; pick a suffix guaranteed to differ from the real one.
+    tampered_suffix = "abc" if not link.endswith("abc") else "xyz"
+    assert client.get(link[:-3] + tampered_suffix).status_code == 404
 
 
 def test_download_limit_and_redelivery_revokes_old_link(client, owner_headers, stripe, outbox, settings):

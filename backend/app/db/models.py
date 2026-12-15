@@ -46,7 +46,12 @@ FINANCIAL_ENTRY_SOURCES = ("manual", "import", "stripe")
 LISTING_STATUSES = ("live", "unpublished")
 ORDER_STATUSES = ("paid", "partially_refunded", "refunded")
 DELIVERY_STATUSES = ("pending", "sent", "failed", "revoked")
-AGENT_ROLES = ("portfolio_manager", "research", "product", "marketing", "finance", "growth")
+AGENT_ROLES = (
+    "portfolio_manager", "research", "product", "marketing", "finance", "growth", "website",
+)
+WEBSITE_VERSION_STATUSES = ("draft", "pending", "live", "superseded")
+DOMAIN_STATUSES = ("pending_approval", "active", "rejected", "removed")
+DOMAIN_CHECK_STATUSES = ("unchecked", "dns_ok", "live", "failed")
 MEMORY_CATEGORIES = (
     "research_finding",
     "portfolio_decision",
@@ -319,7 +324,7 @@ class AgentRun(Base):
         ),
         sa.CheckConstraint(
             "agent_role IN ('portfolio_manager', 'research', 'product', 'marketing', "
-            "'finance', 'growth')",
+            "'finance', 'growth', 'website')",
             name="ck_agent_runs_role",
         ),
         sa.CheckConstraint(
@@ -659,3 +664,87 @@ class ExternalAction(Base):
     created_at: Mapped[datetime] = mapped_column(
         sa.DateTime(timezone=True), nullable=False, server_default=sa.func.now(), index=True
     )
+
+
+# --- Milestone 11: per-business websites and custom domains ---------------
+
+
+class WebsiteVersion(Base):
+    """One versioned site spec for a business. Only one row per business is
+    ``live``; publishing (an executed ``publish_website`` approval) supersedes
+    the previous live version atomically."""
+
+    __tablename__ = "website_versions"
+    __table_args__ = (
+        sa.CheckConstraint(
+            "status IN ('draft', 'pending', 'live', 'superseded')", name="ck_website_versions_status"
+        ),
+        sa.CheckConstraint("version >= 1", name="ck_website_versions_version"),
+        sa.UniqueConstraint("business_id", "version", name="uq_website_versions_business_version"),
+        sa.UniqueConstraint("id", "business_id", name="uq_website_versions_id_business"),
+        sa.Index(
+            "uq_website_versions_one_live", "business_id", unique=True,
+            sqlite_where=sa.text("status = 'live'"), postgresql_where=sa.text("status = 'live'"),
+        ),
+    )
+
+    id: Mapped[uuid.UUID] = mapped_column(sa.Uuid, primary_key=True, default=uuid.uuid4)
+    business_id: Mapped[uuid.UUID] = mapped_column(
+        sa.Uuid, sa.ForeignKey("businesses.id", ondelete="RESTRICT"), nullable=False, index=True
+    )
+    version: Mapped[int] = mapped_column(sa.Integer, nullable=False)
+    spec: Mapped[dict[str, Any]] = mapped_column(JSONType, nullable=False)
+    status: Mapped[str] = mapped_column(sa.String(32), nullable=False, default="draft", index=True)
+    source_task_id: Mapped[uuid.UUID | None] = mapped_column(sa.Uuid, index=True)
+    approval_id: Mapped[uuid.UUID | None] = mapped_column(sa.Uuid, index=True)
+    created_by: Mapped[str] = mapped_column(sa.String(255), nullable=False)
+    published_at: Mapped[datetime | None] = mapped_column(sa.DateTime(timezone=True))
+    created_at: Mapped[datetime] = mapped_column(
+        sa.DateTime(timezone=True), nullable=False, server_default=sa.func.now()
+    )
+
+
+class BusinessDomain(Base):
+    """A custom domain attached to a business (attached only via approval)."""
+
+    __tablename__ = "business_domains"
+    __table_args__ = (
+        sa.CheckConstraint(
+            "status IN ('pending_approval', 'active', 'rejected', 'removed')",
+            name="ck_business_domains_status",
+        ),
+        sa.CheckConstraint(
+            "check_status IN ('unchecked', 'dns_ok', 'live', 'failed')",
+            name="ck_business_domains_check_status",
+        ),
+        sa.CheckConstraint("hostname = lower(hostname)", name="ck_business_domains_hostname_lower"),
+    )
+
+    id: Mapped[uuid.UUID] = mapped_column(sa.Uuid, primary_key=True, default=uuid.uuid4)
+    business_id: Mapped[uuid.UUID] = mapped_column(
+        sa.Uuid, sa.ForeignKey("businesses.id", ondelete="RESTRICT"), nullable=False, index=True
+    )
+    hostname: Mapped[str] = mapped_column(sa.String(253), nullable=False, unique=True)
+    status: Mapped[str] = mapped_column(sa.String(32), nullable=False, default="pending_approval")
+    is_primary: Mapped[bool] = mapped_column(sa.Boolean, nullable=False, default=False)
+    approval_id: Mapped[uuid.UUID | None] = mapped_column(sa.Uuid, index=True)
+    check_status: Mapped[str] = mapped_column(sa.String(32), nullable=False, default="unchecked")
+    check_detail: Mapped[dict[str, Any]] = mapped_column(JSONType, nullable=False, default=dict)
+    last_checked_at: Mapped[datetime | None] = mapped_column(sa.DateTime(timezone=True))
+    created_at: Mapped[datetime] = mapped_column(
+        sa.DateTime(timezone=True), nullable=False, server_default=sa.func.now()
+    )
+
+
+class WebsiteRoute(Base):
+    """Public routing table: ``slug:<business-slug>`` or ``host:<hostname>`` ->
+    business. Readable without a scope (like storefront routes); holds nothing
+    private. Written only by the publish_website / attach_domain executors."""
+
+    __tablename__ = "website_routes"
+
+    route_key: Mapped[str] = mapped_column(sa.String(300), primary_key=True)
+    business_id: Mapped[uuid.UUID] = mapped_column(
+        sa.Uuid, sa.ForeignKey("businesses.id", ondelete="RESTRICT"), nullable=False, index=True
+    )
+    business_slug: Mapped[str] = mapped_column(sa.String(80), nullable=False)

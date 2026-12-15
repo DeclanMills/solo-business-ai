@@ -36,6 +36,10 @@ _APPROVAL_BLOCK_RE = re.compile(
     r"```approval_proposal\s*(\{.*?\})\s*```",
     re.DOTALL | re.IGNORECASE,
 )
+_WEBSITE_BLOCK_RE = re.compile(
+    r"```website_spec\s*(\{.*?\})\s*```",
+    re.DOTALL | re.IGNORECASE,
+)
 _DELIVERABLE_BLOCK_RE = re.compile(
     r"```deliverable_request\s*(\{.*?\})\s*```",
     re.DOTALL | re.IGNORECASE,
@@ -109,6 +113,18 @@ def extract_deliverable_request(output_text: str) -> DeliverableRequest | None:
         title=title[:160],
         context=context,
     )
+
+
+def extract_website_spec(output_text: str) -> dict[str, Any] | None:
+    """Return the raw ``website_spec`` JSON object (validated later), or None."""
+    match = _WEBSITE_BLOCK_RE.search(output_text or "")
+    if not match:
+        return None
+    try:
+        data = json.loads(match.group(1))
+    except json.JSONDecodeError:
+        return None
+    return data if isinstance(data, dict) else None
 
 
 def _parse_responses_payload(data: dict[str, Any]) -> tuple[str, int, int, int]:
@@ -206,6 +222,9 @@ class OpenAIResponsesClient:
             output_text, task_id=request.task_id, turn_number=request.turn_number
         )
         deliverable_request = extract_deliverable_request(output_text)
+        website_spec = (
+            extract_website_spec(output_text) if request.agent_role == "website" else None
+        )
 
         return TurnResult(
             provider=self.provider,
@@ -218,4 +237,5 @@ class OpenAIResponsesClient:
             proposed_approval=proposed_approval,
             web_search_calls=web_search_calls,
             deliverable_request=deliverable_request,
+            website_spec=website_spec,
         )
