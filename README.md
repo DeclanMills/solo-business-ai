@@ -1,0 +1,209 @@
+# Solo Business AI
+
+A central management platform for a portfolio of small businesses run with
+the help of AI agents.
+
+**Current status: Milestone 2, business schema, Row-Level Security, and business isolation.**
+It builds on Milestone 1 (FastAPI backend, configuration, migrations, health endpoint, owner-only global emergency stop with append-only audit logs, Docker setup) by adding the core business tables, fixed-precision decimal financial storage, PostgreSQL Row-Level Security, an owner-only Business API, and an explicitly authorised owner-level portfolio overview.
+
+This milestone does not include AI agents, OpenAI SDK, Langfuse, external integrations, or a Streamlit dashboard. Those come in later milestones.
+
+---
+
+## What Milestones 1 & 2 guarantee
+
+| Requirement | How it is enforced |
+|---|---|
+| Emergency stop is **active** on first setup | Migration `0001_foundation` creates the state row with the stop on and records it in the audit log |
+| Only the authenticated owner can activate or clear it | Endpoints need a valid HS256 JWT (`aud=authenticated`, `role=authenticated`) whose `sub` equals `OWNER_USER_ID`. If auth is not configured, endpoints return **503**; they never become open. |
+| Every change needs a reason and is audited | The reason must be 10 to 1000 characters after trimming. The state change and audit insert happen in **one transaction**, so a failed audit write rolls back the change. |
+| Audit log is append-only and preserved on archive | Database triggers block `UPDATE`, `DELETE` and (on PostgreSQL) `TRUNCATE` on `audit_logs`. Businesses cannot be hard-deleted; archiving sets `status = 'archived'` and keeps all audit history intact. |
+| Strict business isolation + owner portfolio view | PostgreSQL `ENABLE` + `FORCE ROW LEVEL SECURITY` fails closed when no scope is set, isolates single-business scope to one `business_id`, and supports an explicitly authorised `owner_all` portfolio scope. Composite foreign keys also block cross-business links at the database level. |
+| Fixed-precision decimals for all money | Every financial and cost column uses fixed-precision storage (`NUMERIC(14, 2)` / `NUMERIC(12, 6)` on PostgreSQL; exact quantized text on SQLite). Python floats are rejected. Actual `financial_entries` and estimated `ai_usage_costs` live in separate tables. |
+| Agents and external actions stay disabled | `AGENT_EXECUTION_ENABLED` and `EXTERNAL_ACTIONS_ENABLED` are locked to `false`; the app refuses to start if either is `true`. Clearing the stop does **not** enable them. |
+| Stop blocks claims, checkpoints and external actions | `assert_can_claim_task`, `assert_agent_checkpoint` and `assert_external_action_allowed` read the stop fresh from the database every time. If the state row is missing, they treat the stop as active. |
+| Tests never touch a live database | Each test uses a new temporary SQLite file, or a **local** PostgreSQL database whose name contains `test`. PostgreSQL RLS tests run under a dedicated non-superuser, `NOBYPASSRLS` role. |
+| No paid services needed | OpenAI, Supabase, Langfuse and Railway settings are all optional and unused |
+
+---
+
+## Project layout
+
+```text
+solo-business-ai/
+├── .env.example                 # Placeholder-only environment template
+├── .gitignore
+├── docker-compose.yml           # Local PostgreSQL + API (+ optional test DB)
+├── README.md
+└── backend/
+    ├── Dockerfile               # Portable image (local Docker / Railway)
+    ├── .dockerignore
+    ├── alembic.ini              # Migration config (no credentials stored)
+    ├── pyproject.toml           # Project metadata + pytest settings
+    ├── requirements.txt         # Runtime dependencies
+    ├── requirements-dev.txt     # + test dependencies
+    ├── app/
+    │   ├── main.py              # FastAPI app factory
+    │   ├── config.py            # Settings, validation, capability locks
+    │   ├── api/
+    │   │   ├── deps.py          # Shared dependencies (settings, DB session)
+    │   │   └── v1/
+    │   │       ├── health.py    # GET /api/v1/health
+    │   │       └── system.py    # Owner-only emergency stop endpoints
+    │   ├── auth/owner.py        # Owner JWT verification (fails closed)
+    │   ├── services/
+    │   │   └── emergency_stop.py  # State changes + enforcement guards
+    │   ├── db/
+    │   │   ├── models.py        # system_state, audit_logs
+    │   │   ├── session.py       # Engine + session factory
+    │   │   ├── migrate.py       # Programmatic migrations (tests)
+    │   │   ├── safety.py        # Test-database safety check
+    │   │   └── migrations/      # Alembic env + 0001_foundation
+    │   └── cli/dev_token.py     # Local-only owner token generator
+    └── tests/                   # Automated test suite
+```
+
+---
+
+## Running locally (no Docker)
+
+Requires Python 3.12 or newer. The commands below are for macOS/Linux. Windows
+PowerShell commands follow.
+
+```bash
+# 1. Install dependencies (a virtual environment is recommended)
+cd backend
+python -m venv .venv && source .venv/bin/activate
+pip install -r requirements-dev.txt
+
+# 2. Create your environment file
+cp ../.env.example ../.env
+python -c "import secrets; print(secrets.token_urlsafe(48))"   # paste as AUTH_JWT_SECRET
+python -c "import uuid; print(uuid.uuid4())"                    # paste as OWNER_USER_ID
+
+# 3. Create the database schema (SQLite file backend/local_dev.db by default)
+alembic upgrade head
+
+# 4. Start the API
+uvicorn app.main:create_app --factory --reload --port 8000
+```
+
+Then:
+
+```bash
+# Public health check
+curl http://localhost:8000/api/v1/health
+
+# Owner token (local development only; refuses unless APP_ENV=development)
+TOKEN=$(python -m app.cli.dev_token --minutes 30)
+
+# Read the emergency stop
+curl -H "Authorization: Bearer $TOKEN" http://localhost:8000/api/v1/system/emergency-stop
+
+# Clear it (reason required, audited)
+curl -X POST -H "Authorization: Bearer $TOKEN" -H "Content-Type: application/json" \
+  -d '{"reason": "Owner verified local setup"}' \
+  http://localhost:8000/api/v1/system/emergency-stop/clear
+
+# Activate it again (reason required, audited)
+curl -X POST -H "Authorization: Bearer $TOKEN" -H "Content-Type: application/json" \
+  -d '{"reason": "Halting all activity for review"}' \
+  http://localhost:8000/api/v1/system/emergency-stop/activate
+```
+
+Interactive API docs: http://localhost:8000/docs (disabled when `APP_ENV=production`).
+
+### Windows PowerShell
+
+Run these commands from `solo-business-ai\backend`. Run each line separately;
+older PowerShell versions do not support `&&`:
+
+```powershell
+python -m venv .venv
+.\.venv\Scripts\Activate.ps1
+pip install -r requirements-dev.txt
+Copy-Item ..\.env.example ..\.env
+python -c "import secrets; print(secrets.token_urlsafe(48))"
+python -c "import uuid; print(uuid.uuid4())"
+notepad ..\.env
+alembic upgrade head
+uvicorn app.main:create_app --factory --reload --port 8000
+```
+
+Copy the output of the first Python command into `AUTH_JWT_SECRET` in the
+`.env` file, and the second into `OWNER_USER_ID`. Save the file before running
+the migration. If PowerShell blocks virtual-environment activation, run
+`Set-ExecutionPolicy -Scope Process -ExecutionPolicy Bypass` once in that
+PowerShell window, then retry the activation command.
+
+## Running locally with Docker
+
+```bash
+cp .env.example .env          # set POSTGRES_PASSWORD, AUTH_JWT_SECRET, OWNER_USER_ID
+docker compose up --build     # API on http://localhost:8000, migrations run automatically
+```
+
+---
+
+## Running the tests
+
+From `solo-business-ai/backend`:
+
+```bash
+# Default: each test gets its own temporary SQLite database
+python -m pytest -v
+```
+
+Optionally, run the same suite against PostgreSQL to verify the
+PostgreSQL-specific triggers. Use a throwaway local database:
+
+```bash
+docker compose --profile test up -d postgres-test        # from solo-business-ai/
+TEST_DATABASE_URL=postgresql://solo:solo_test_only@localhost:55432/solo_test \
+  python -m pytest -v                                    # from backend/
+docker compose --profile test down
+```
+
+The suite refuses to start if `TEST_DATABASE_URL` points anywhere other than
+a local database whose name contains `test`. Each test rebuilds the schema
+from scratch using the real migrations.
+
+---
+
+## API (Milestones 1 & 2)
+
+| Method | Path | Auth | Purpose |
+|---|---|---|---|
+| GET | `/api/v1/health` | none | Liveness and database connectivity (`503` if the DB is unreachable) |
+| GET | `/api/v1/system/emergency-stop` | owner | Current stop state and capability flags |
+| POST | `/api/v1/system/emergency-stop/activate` | owner | Activate the stop. Body: `{"reason": "..."}` |
+| POST | `/api/v1/system/emergency-stop/clear` | owner | Clear the stop. Body: `{"reason": "..."}` |
+| POST | `/api/v1/businesses` | owner | Create a business (audited atomically) |
+| GET | `/api/v1/businesses` | owner | List businesses (optional `?status=...`; empty list when none exist) |
+| GET | `/api/v1/businesses/{business_id}` | owner | Fetch one business |
+| PATCH | `/api/v1/businesses/{business_id}` | owner | Update or archive (`status: "archived"`) a business (audited atomically) |
+| GET | `/api/v1/portfolio/overview` | owner | Explicitly authorised owner-level portfolio view across all businesses |
+
+---
+
+## Known limitations and security notes
+
+* **Token verification uses a shared HS256 secret.** This matches Supabase's
+  legacy JWT secret and works fully offline. Supabase projects that use
+  asymmetric signing keys (JWKS) will need JWKS verification, planned for the
+  Supabase integration milestone.
+* **Single owner.** Owner identity is one configured UUID. Multi-user roles
+  are out of scope.
+* **Database role for production RLS.** PostgreSQL RLS is enabled and forced
+  on all business tables and `audit_logs`, and verified under a non-superuser
+  `NOBYPASSRLS` role in tests. In production, the API should connect with a
+  non-superuser role that cannot alter triggers or bypass RLS.
+* **The dev token helper** can only run with `APP_ENV=development`, and only
+  creates tokens signed with your own local secret. Owner tokens in
+  production come from Supabase Auth.
+* **No rate limiting or CORS configuration** yet. The API is not intended to
+  be exposed publicly until the authentication milestone.
+* **Migrations run when the container starts.** This is fine for a single
+  instance. With multiple replicas, run migrations as a separate release step.
+* **Dependencies use version ranges.** Pin exact versions (for example with
+  `pip freeze` or `pip-tools`) before the first production deploy.

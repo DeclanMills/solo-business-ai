@@ -1,0 +1,52 @@
+# Local stack: PostgreSQL + backend API. No external or paid services.
+#
+#   docker compose up --build                       # API on http://localhost:8000
+#   docker compose --profile test up -d postgres-test   # throwaway test database
+#
+# Values come from ./.env (copy .env.example first).
+
+services:
+  db:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-solo}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in .env}
+      POSTGRES_DB: ${POSTGRES_DB:-solo_business}
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    ports:
+      - "127.0.0.1:5432:5432"
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-solo} -d ${POSTGRES_DB:-solo_business}"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
+  api:
+    build: ./backend
+    env_file: .env
+    environment:
+      # Inside Docker the API talks to the "db" service, overriding .env.
+      DATABASE_URL: postgresql://${POSTGRES_USER:-solo}:${POSTGRES_PASSWORD}@db:5432/${POSTGRES_DB:-solo_business}
+    ports:
+      - "127.0.0.1:8000:8000"
+    depends_on:
+      db:
+        condition: service_healthy
+
+  # Isolated database for running the test suite against PostgreSQL.
+  # Data lives in memory (tmpfs) and disappears when the container stops.
+  postgres-test:
+    profiles: ["test"]
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_USER: solo
+      POSTGRES_PASSWORD: solo_test_only
+      POSTGRES_DB: solo_test
+    tmpfs:
+      - /var/lib/postgresql/data
+    ports:
+      - "127.0.0.1:55432:5432"
+
+volumes:
+  pgdata:

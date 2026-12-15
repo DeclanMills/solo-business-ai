@@ -1,0 +1,10 @@
+[project]
+name = "solo-business-ai-backend"
+version = "0.1.0"
+description = "Solo Business AI backend (Milestone 1 foundation)"
+requires-python = ">=3.12"
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-ra"
+filterwarnings = ["error::DeprecationWarning:app.*"]

@@ -1,0 +1,169 @@
+"""Application configuration loaded from environment variables.
+
+All secrets are wrapped in ``SecretStr`` so they never appear in ``repr``,
+logs or error messages. Nothing in Milestone 1 requires a paid external
+service: every external credential is optional.
+"""
+
+from decimal import Decimal
+from functools import lru_cache
+from pathlib import Path
+from typing import Literal
+from uuid import UUID
+
+from pydantic import Field, SecretStr, field_validator, model_validator
+from pydantic_settings import BaseSettings, SettingsConfigDict
+from sqlalchemy.engine import make_url
+
+from app.db.safety import is_safe_test_database_url
+
+# solo-business-ai/.env (one level above backend/)
+PROJECT_ROOT = Path(__file__).resolve().parents[2]
+ENV_FILE = PROJECT_ROOT / ".env"
+
+MIN_JWT_SECRET_LENGTH = 32
+
+_OPTIONAL_FIELDS = (
+    "auth_jwt_secret",
+    "auth_jwt_issuer",
+    "owner_user_id",
+    "supabase_url",
+    "supabase_service_role_key",
+    "openai_api_key",
+    "openai_model_portfolio_manager",
+    "openai_model_research",
+    "openai_model_product",
+    "langfuse_public_key",
+    "langfuse_secret_key",
+    "langfuse_host",
+)
+
+
+class Settings(BaseSettings):
+    model_config = SettingsConfigDict(
+        env_file=ENV_FILE,
+        env_file_encoding="utf-8",
+        extra="ignore",
+        case_sensitive=False,
+        # Never echo rejected values (which may be secrets) in error messages.
+        hide_input_in_errors=True,
+    )
+
+    # --- Application -------------------------------------------------------
+    app_name: str = "Solo Business AI"
+    app_env: Literal["development", "test", "production"] = "development"
+    log_level: str = "INFO"
+
+    # --- Database ----------------------------------------------------------
+    # Local development defaults to a SQLite file so no external service is
+    # needed. Production must use PostgreSQL (Supabase).
+    database_url: str = "sqlite:///./local_dev.db"
+    db_echo: bool = False
+
+    # --- Owner authentication (Supabase-compatible HS256 JWTs) -------------
+    auth_jwt_secret: SecretStr | None = None
+    auth_jwt_audience: str = "authenticated"
+    auth_jwt_issuer: str | None = None
+    owner_user_id: UUID | None = None
+
+    # --- Supabase (backend only; not used in Milestone 1) ------------------
+    supabase_url: str | None = None
+    supabase_service_role_key: SecretStr | None = None
+
+    # --- OpenAI (not used in Milestone 1; no model name is hardcoded) ------
+    openai_api_key: SecretStr | None = None
+    openai_model_portfolio_manager: str | None = None
+    openai_model_research: str | None = None
+    openai_model_product: str | None = None
+
+    # --- Langfuse (not used in Milestone 1) --------------------------------
+    langfuse_public_key: SecretStr | None = None
+    langfuse_secret_key: SecretStr | None = None
+    langfuse_host: str | None = None
+
+    # --- Default agent task limits (enforced from Milestone 4) -------------
+    default_task_cost_limit_usd: Decimal = Field(Decimal("0.50"), gt=0, le=100)
+    default_task_max_turns: int = Field(10, ge=1, le=100)
+    default_task_timeout_seconds: int = Field(300, ge=10, le=3600)
+    default_task_retry_limit: int = Field(2, ge=0, le=10)
+
+    # --- Capability locks --------------------------------------------------
+    # Locked off in Milestone 1. They will be unlocked in a later milestone,
+    # and even then the emergency stop overrides them.
+    agent_execution_enabled: bool = False
+    external_actions_enabled: bool = False
+
+    @field_validator(*_OPTIONAL_FIELDS, mode="before")
+    @classmethod
+    def _blank_to_none(cls, value: object) -> object:
+        if isinstance(value, str) and value.strip() == "":
+            return None
+        return value
+
+    @field_validator("database_url")
+    @classmethod
+    def _normalise_database_url(cls, value: str) -> str:
+        # Supabase and Railway hand out postgres:// or postgresql:// URLs;
+        # SQLAlchemy needs the psycopg driver named explicitly.
+        if value.startswith("postgres://"):
+            value = "postgresql+psycopg://" + value[len("postgres://") :]
+        elif value.startswith("postgresql://"):
+            value = "postgresql+psycopg://" + value[len("postgresql://") :]
+        make_url(value)  # raises on malformed URLs
+        return value
+
+    @field_validator("auth_jwt_secret")
+    @classmethod
+    def _check_jwt_secret_length(cls, value: SecretStr | None) -> SecretStr | None:
+        if value is not None and value.get_secret_value().startswith("replace-with"):
+            raise ValueError("AUTH_JWT_SECRET still contains the .env.example placeholder")
+        if value is not None and len(value.get_secret_value()) < MIN_JWT_SECRET_LENGTH:
+            raise ValueError(
+                f"AUTH_JWT_SECRET must be at least {MIN_JWT_SECRET_LENGTH} characters"
+            )
+        return value
+
+    @field_validator("agent_execution_enabled", "external_actions_enabled")
+    @classmethod
+    def _locked_in_milestone_1(cls, value: bool, info) -> bool:
+        if value:
+            raise ValueError(
+                f"{info.field_name.upper()} cannot be enabled in Milestone 1; "
+                "it will be unlocked in a later milestone"
+            )
+        return value
+
+    @model_validator(mode="after")
+    def _environment_rules(self) -> "Settings":
+        backend = make_url(self.database_url).get_backend_name()
+
+        if self.app_env == "test" and not is_safe_test_database_url(self.database_url):
+            raise ValueError(
+                "APP_ENV=test requires a SQLite database or a local PostgreSQL "
+                "database whose name contains 'test'"
+            )
+
+        if self.app_env == "production":
+            missing = []
+            if backend != "postgresql":
+                missing.append("DATABASE_URL (PostgreSQL)")
+            if self.auth_jwt_secret is None:
+                missing.append("AUTH_JWT_SECRET")
+            if self.owner_user_id is None:
+                missing.append("OWNER_USER_ID")
+            if missing:
+                raise ValueError("Production requires: " + ", ".join(missing))
+        return self
+
+    @property
+    def is_sqlite(self) -> bool:
+        return make_url(self.database_url).get_backend_name() == "sqlite"
+
+    @property
+    def owner_auth_configured(self) -> bool:
+        return self.auth_jwt_secret is not None and self.owner_user_id is not None
+
+
+@lru_cache
+def get_settings() -> Settings:
+    return Settings()
