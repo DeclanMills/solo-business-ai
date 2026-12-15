@@ -1,0 +1,592 @@
+"""Solo Business AI — Owner Dashboard (Streamlit).
+
+Run locally:
+    streamlit run app.py
+
+Connects strictly to the FastAPI backend via HTTP using the owner's Bearer
+token. Never accesses the database directly and never invents fake metrics.
+"""
+
+from datetime import datetime, timezone
+import os
+
+import streamlit as st
+
+from api_client import ApiClientError, DashboardApiClient
+
+DEFAULT_API_URL = os.environ.get("API_BASE_URL", "http://127.0.0.1:8000")
+
+st.set_page_config(
+    page_title="Solo Business AI — Owner Dashboard",
+    layout="wide",
+)
+
+
+def _format_currency_map(values: dict[str, str]) -> str:
+    if not values:
+        return "No entries yet"
+    return " · ".join(f"{cur} {amt}" for cur, amt in sorted(values.items()))
+
+
+def _get_client() -> DashboardApiClient:
+    return DashboardApiClient(
+        base_url=st.session_state.get("api_base_url", DEFAULT_API_URL),
+        token=st.session_state.get("owner_token", ""),
+    )
+
+
+def _render_sidebar() -> str:
+    st.sidebar.title("Solo Business AI")
+    st.sidebar.caption("Owner Control Panel")
+
+    st.sidebar.text_input(
+        "Backend API URL",
+        value=st.session_state.get("api_base_url", DEFAULT_API_URL),
+        key="api_base_url",
+    )
+    st.sidebar.text_input(
+        "Owner Bearer Token",
+        value=st.session_state.get("owner_token", ""),
+        type="password",
+        key="owner_token",
+        help="Locally, generate one in backend/ with: python -m app.cli.dev_token --minutes 60",
+    )
+
+    client = _get_client()
+    try:
+        health = client.health()
+        st.sidebar.success(
+            f"API: {health.get('status', 'ok')} · DB: {health.get('database', 'ok')}"
+        )
+    except ApiClientError as exc:
+        st.sidebar.error(f"API unreachable: {exc.detail}")
+
+    page = st.sidebar.radio(
+        "Navigation",
+        [
+            "Portfolio Overview",
+            "Businesses",
+            "Products & Tasks",
+            "Approval Inbox",
+            "Finance & AI Costs",
+            "Agent Runs",
+        ],
+    )
+    return page
+
+
+def _require_token() -> bool:
+    if not st.session_state.get("owner_token", "").strip():
+        st.info(
+            "Paste your Owner Bearer Token in the sidebar to load your portfolio. "
+            "For local development, run `python -m app.cli.dev_token --minutes 60` "
+            "inside `solo-business-ai/backend`."
+        )
+        return False
+    return True
+
+
+def _page_portfolio(client: DashboardApiClient) -> None:
+    st.header("Portfolio Overview")
+    if not _require_token():
+        return
+
+    try:
+        overview = client.get_portfolio_overview()
+        stop = client.get_emergency_stop()
+    except ApiClientError as exc:
+        st.error(exc.detail)
+        return
+
+    # Emergency stop banner & control
+    if stop["active"]:
+        st.error(
+            f"**GLOBAL EMERGENCY STOP IS ACTIVE** — {stop.get('reason') or 'No reason recorded'}"
+        )
+    else:
+        st.success(
+            f"**Global emergency stop is cleared** — Last change: {stop.get('reason') or 'N/A'}"
+        )
+
+    col_cap1, col_cap2, col_cap3 = st.columns(3)
+    col_cap1.metric("Emergency Stop", "ACTIVE" if stop["active"] else "CLEARED")
+    col_cap2.metric(
+        "Agent Execution", "ENABLED" if stop["agent_execution_enabled"] else "DISABLED"
+    )
+    col_cap3.metric(
+        "External Actions", "ENABLED" if stop["external_actions_enabled"] else "DISABLED"
+    )
+
+    with st.expander("Change Global Emergency Stop (audited)"):
+        with st.form("emergency_stop_form"):
+            reason = st.text_input(
+                "Reason (minimum 10 characters)",
+                placeholder="Explain why you are activating or clearing the stop...",
+            )
+            c1, c2 = st.columns(2)
+            activate_clicked = c1.form_submit_button("Activate Emergency Stop", type="primary")
+            clear_clicked = c2.form_submit_button("Clear Emergency Stop")
+            if activate_clicked:
+                try:
+                    client.activate_emergency_stop(reason)
+                    st.success("Emergency stop activated.")
+                    st.rerun()
+                except ApiClientError as exc:
+                    st.error(exc.detail)
+            elif clear_clicked:
+                try:
+                    client.clear_emergency_stop(reason)
+                    st.success("Emergency stop cleared.")
+                    st.rerun()
+                except ApiClientError as exc:
+                    st.error(exc.detail)
+
+    st.divider()
+
+    # Portfolio KPIs — actual financials strictly separated from estimated AI costs
+    m1, m2, m3, m4 = st.columns(4)
+    m1.metric("Total Businesses", overview["total_businesses"])
+    by_status = overview["businesses_by_status"]
+    m2.metric(
+        "Active / Paused",
+        f"{by_status.get('active', 0)} / {by_status.get('paused', 0)}",
+    )
+    actual = overview["portfolio_actual_financials"]
+    m3.metric("Actual Net (by currency)", _format_currency_map(actual["net_by_currency"]))
+    m4.metric(
+        "Estimated AI Usage Cost (USD)",
+        f"${overview['portfolio_estimated_ai_usage_cost_usd']}",
+        help="Strictly separate from actual revenue and expenses.",
+    )
+
+    st.subheader("Businesses in Portfolio")
+    businesses = overview["businesses"]
+    if not businesses:
+        st.info("No businesses yet. Open the **Businesses** tab to create your first business.")
+        return
+
+    table_rows = [
+        {
+            "Name": b["name"],
+            "Slug": b["slug"],
+            "Status": b["status"],
+            "Currency": b["currency"],
+            "Monthly Budget (USD)": b["monthly_budget_usd"] or "—",
+            "Products": b["product_count"],
+            "Open Tasks": b["open_task_count"],
+            "Pending Approvals": b["pending_approval_count"],
+            "Actual Revenue": _format_currency_map(b["actual_financials"]["revenue_by_currency"]),
+            "Actual Expenses": _format_currency_map(b["actual_financials"]["expense_by_currency"]),
+            "Est. AI Cost (USD)": f"${b['estimated_ai_usage_cost_usd']}",
+        }
+        for b in businesses
+    ]
+    st.dataframe(table_rows, use_container_width=True, hide_index=True)
+
+
+def _page_businesses(client: DashboardApiClient) -> None:
+    st.header("Businesses")
+    if not _require_token():
+        return
+
+    with st.expander("Create New Business", expanded=False):
+        with st.form("create_business_form"):
+            name = st.text_input("Business name", placeholder="North Star Studio")
+            slug = st.text_input("Slug (lowercase letters, numbers, hyphens)", placeholder="north-star")
+            description = st.text_area("Description (optional)")
+            c1, c2, c3 = st.columns(3)
+            status_val = c1.selectbox("Initial status", ["draft", "active", "paused"])
+            currency = c2.text_input("Currency (3-letter code)", value="GBP", max_chars=3)
+            budget = c3.text_input("Monthly budget USD (optional, e.g. 250.00)", value="")
+            if st.form_submit_button("Create Business", type="primary"):
+                payload = {
+                    "name": name,
+                    "slug": slug,
+                    "description": description or None,
+                    "status": status_val,
+                    "currency": currency.upper(),
+                }
+                if budget.strip():
+                    payload["monthly_budget_usd"] = budget.strip()
+                try:
+                    client.create_business(payload)
+                    st.success(f"Created business '{name}'.")
+                    st.rerun()
+                except ApiClientError as exc:
+                    st.error(exc.detail)
+
+    try:
+        businesses = client.list_businesses()
+    except ApiClientError as exc:
+        st.error(exc.detail)
+        return
+
+    if not businesses:
+        st.info("No businesses created yet.")
+        return
+
+    labels = {f"{b['name']} ({b['slug']}) — {b['status']}": b for b in businesses}
+    chosen_label = st.selectbox("Select a business to manage", list(labels.keys()))
+    biz = labels[chosen_label]
+
+    st.write(
+        f"**Status:** `{biz['status']}` · **Currency:** `{biz['currency']}` · "
+        f"**Monthly Budget (USD):** `{biz['monthly_budget_usd'] or 'None'}`"
+    )
+    if biz.get("description"):
+        st.write(biz["description"])
+
+    c_pause, c_archive = st.columns(2)
+    with c_pause:
+        with st.form("pause_resume_form"):
+            reason = st.text_input("Reason (10+ characters)", key="pause_reason")
+            b1, b2 = st.columns(2)
+            if b1.form_submit_button("Pause Business"):
+                try:
+                    client.pause_business(biz["id"], reason)
+                    st.success("Business paused.")
+                    st.rerun()
+                except ApiClientError as exc:
+                    st.error(exc.detail)
+            if b2.form_submit_button("Resume Business"):
+                try:
+                    client.resume_business(biz["id"], reason)
+                    st.success("Business resumed.")
+                    st.rerun()
+                except ApiClientError as exc:
+                    st.error(exc.detail)
+
+    with c_archive:
+        with st.form("archive_business_form"):
+            st.caption("Archiving makes a business read-only while preserving all audit logs.")
+            if st.form_submit_button("Archive Business"):
+                try:
+                    client.update_business(biz["id"], {"status": "archived"})
+                    st.success("Business archived (audit history preserved).")
+                    st.rerun()
+                except ApiClientError as exc:
+                    st.error(exc.detail)
+
+
+def _select_business(client: DashboardApiClient) -> dict | None:
+    try:
+        businesses = client.list_businesses()
+    except ApiClientError as exc:
+        st.error(exc.detail)
+        return None
+    if not businesses:
+        st.info("Create a business first under **Businesses**.")
+        return None
+    labels = {f"{b['name']} ({b['slug']}) [{b['status']}]": b for b in businesses}
+    choice = st.selectbox("Business", list(labels.keys()))
+    return labels[choice]
+
+
+def _page_products_and_tasks(client: DashboardApiClient) -> None:
+    st.header("Products & Tasks")
+    if not _require_token():
+        return
+
+    biz = _select_business(client)
+    if biz is None:
+        return
+
+    if biz["status"] in ("paused", "archived"):
+        st.warning(
+            f"This business is currently **{biz['status']}**. Creating new tasks is blocked until it is active."
+        )
+
+    tab_prod, tab_tasks = st.tabs(["Products", "Tasks"])
+
+    with tab_prod:
+        with st.form("create_product_form"):
+            p_name = st.text_input("Product name")
+            p_desc = st.text_area("Product description (optional)")
+            c1, c2, c3 = st.columns(3)
+            p_status = c1.selectbox("Status", ["idea", "draft", "active", "paused", "retired"])
+            p_price = c2.text_input("Unit price (optional, e.g. 19.99)")
+            p_cur = c3.text_input("Currency", value=biz["currency"], max_chars=3)
+            if st.form_submit_button("Add Product"):
+                payload = {
+                    "name": p_name,
+                    "description": p_desc or None,
+                    "status": p_status,
+                    "currency": p_cur.upper(),
+                }
+                if p_price.strip():
+                    payload["unit_price"] = p_price.strip()
+                try:
+                    client.create_product(biz["id"], payload)
+                    st.success("Product created.")
+                    st.rerun()
+                except ApiClientError as exc:
+                    st.error(exc.detail)
+
+        try:
+            products = client.list_products(biz["id"])
+        except ApiClientError as exc:
+            st.error(exc.detail)
+            products = []
+
+        if not products:
+            st.info("No products for this business yet.")
+        else:
+            st.dataframe(
+                [
+                    {
+                        "Name": p["name"],
+                        "Status": p["status"],
+                        "Unit Price": f"{p['currency']} {p['unit_price']}" if p["unit_price"] else "—",
+                        "Created": p["created_at"],
+                    }
+                    for p in products
+                ],
+                use_container_width=True,
+                hide_index=True,
+            )
+
+    with tab_tasks:
+        with st.form("create_task_form"):
+            t_title = st.text_input("Task title")
+            t_type = st.text_input("Task type", value="research")
+            t_desc = st.text_area("Description (optional)")
+            c1, c2 = st.columns(2)
+            t_cost = c1.text_input("Cost limit USD (optional, e.g. 0.50)", value="0.50")
+            t_turns = c2.number_input("Max turns", min_value=1, max_value=100, value=10)
+            if st.form_submit_button("Queue Task"):
+                payload = {
+                    "title": t_title,
+                    "task_type": t_type,
+                    "description": t_desc or None,
+                    "max_turns": int(t_turns),
+                }
+                if t_cost.strip():
+                    payload["cost_limit_usd"] = t_cost.strip()
+                try:
+                    client.create_task(biz["id"], payload)
+                    st.success("Task queued.")
+                    st.rerun()
+                except ApiClientError as exc:
+                    st.error(exc.detail)
+
+        try:
+            tasks = client.list_tasks(biz["id"])
+        except ApiClientError as exc:
+            st.error(exc.detail)
+            tasks = []
+
+        if not tasks:
+            st.info("No tasks queued for this business yet.")
+        else:
+            for t in tasks:
+                with st.container(border=True):
+                    c1, c2 = st.columns([4, 1])
+                    c1.write(
+                        f"**{t['title']}** (`{t['task_type']}`) — status: `{t['status']}` · "
+                        f"limit: `${t['cost_limit_usd'] or 'default'}` · max turns: `{t['max_turns']}`"
+                    )
+                    if t["status"] == "queued" and c2.button("Cancel", key=f"cancel_{t['id']}"):
+                        try:
+                            client.cancel_task(biz["id"], t["id"])
+                            st.rerun()
+                        except ApiClientError as exc:
+                            st.error(exc.detail)
+
+
+def _page_approvals(client: DashboardApiClient) -> None:
+    st.header("Approval Inbox")
+    if not _require_token():
+        return
+
+    status_filter = st.selectbox("Filter by status", ["all", "pending", "approved", "rejected"])
+    try:
+        approvals = client.list_approvals(
+            status=None if status_filter == "all" else status_filter
+        )
+    except ApiClientError as exc:
+        st.error(exc.detail)
+        return
+
+    if not approvals:
+        st.info("Approval inbox is empty.")
+        return
+
+    for appr in approvals:
+        with st.container(border=True):
+            st.write(
+                f"**{appr['action_type']}** — `{appr['status']}` · "
+                f"execution: `{appr['execution_status']}` · requested by `{appr['requested_by']}`"
+            )
+            st.write(appr["summary"])
+            if appr["status"] == "pending":
+                reason = st.text_input(
+                    "Decision reason (10+ characters)", key=f"reason_{appr['id']}"
+                )
+                c1, c2 = st.columns(2)
+                if c1.button("Approve", key=f"approve_{appr['id']}", type="primary"):
+                    try:
+                        client.approve_approval(appr["id"], reason)
+                        st.success("Approved.")
+                        st.rerun()
+                    except ApiClientError as exc:
+                        st.error(exc.detail)
+                if c2.button("Reject", key=f"reject_{appr['id']}"):
+                    try:
+                        client.reject_approval(appr["id"], reason)
+                        st.success("Rejected.")
+                        st.rerun()
+                    except ApiClientError as exc:
+                        st.error(exc.detail)
+            elif appr["status"] == "approved" and appr["execution_status"] != "executed":
+                if st.button("Attempt Execute", key=f"exec_{appr['id']}"):
+                    try:
+                        res = client.execute_approval(appr["id"])
+                        st.success(f"Executed (already_executed={res['already_executed']}).")
+                        st.rerun()
+                    except ApiClientError as exc:
+                        st.warning(f"Execution blocked: {exc.detail}")
+
+
+def _page_finance(client: DashboardApiClient) -> None:
+    st.header("Actual Finance Ledger & Estimated AI Usage")
+    st.caption(
+        "Actual revenue and expenses are stored separately from estimated AI model usage costs."
+    )
+    if not _require_token():
+        return
+
+    tab_actual, tab_ai = st.tabs(["Actual Finance Ledger", "Estimated AI Usage Costs"])
+
+    with tab_actual:
+        biz = _select_business(client)
+        if biz is not None:
+            try:
+                summary = client.get_finance_summary(biz["id"])
+                entries = client.list_financial_entries(biz["id"])
+            except ApiClientError as exc:
+                st.error(exc.detail)
+                return
+
+            c1, c2, c3 = st.columns(3)
+            c1.metric("Actual Revenue", _format_currency_map(summary["revenue_by_currency"]))
+            c2.metric("Actual Expenses", _format_currency_map(summary["expense_by_currency"]))
+            c3.metric("Actual Net", _format_currency_map(summary["net_by_currency"]))
+
+            with st.expander("Record Actual Revenue or Expense"):
+                with st.form("record_finance_form"):
+                    f1, f2, f3 = st.columns(3)
+                    e_type = f1.selectbox("Type", ["revenue", "expense"])
+                    amount = f2.text_input("Amount (exact decimal, e.g. 49.99)")
+                    currency = f3.text_input("Currency", value=biz["currency"], max_chars=3)
+                    category = st.text_input("Category", placeholder="sales, hosting, fees...")
+                    desc = st.text_input("Description (optional)")
+                    if st.form_submit_button("Record Entry", type="primary"):
+                        try:
+                            client.record_financial_entry(
+                                biz["id"],
+                                {
+                                    "entry_type": e_type,
+                                    "amount": amount.strip(),
+                                    "currency": currency.upper(),
+                                    "category": category,
+                                    "description": desc or None,
+                                    "occurred_at": datetime.now(timezone.utc).isoformat(),
+                                },
+                            )
+                            st.success("Financial entry recorded.")
+                            st.rerun()
+                        except ApiClientError as exc:
+                            st.error(exc.detail)
+
+            if not entries:
+                st.info("No actual financial entries recorded for this business yet.")
+            else:
+                st.dataframe(
+                    [
+                        {
+                            "Date": e["occurred_at"],
+                            "Type": e["entry_type"],
+                            "Amount": f"{e['currency']} {e['amount']}",
+                            "Category": e["category"],
+                            "Description": e["description"] or "",
+                        }
+                        for e in entries
+                    ],
+                    use_container_width=True,
+                    hide_index=True,
+                )
+
+    with tab_ai:
+        try:
+            portfolio_ai = client.get_portfolio_ai_usage_rollup()
+        except ApiClientError as exc:
+            st.error(exc.detail)
+            return
+
+        c1, c2, c3 = st.columns(3)
+        c1.metric("Portfolio Est. AI Cost (USD)", f"${portfolio_ai['total_estimated_cost_usd']}")
+        c2.metric("Total Input Tokens", portfolio_ai["total_input_tokens"])
+        c3.metric("Total Output Tokens", portfolio_ai["total_output_tokens"])
+
+        if not portfolio_ai["by_model"]:
+            st.info("No estimated AI usage recorded yet.")
+        else:
+            st.dataframe(portfolio_ai["by_model"], use_container_width=True, hide_index=True)
+
+
+def _page_agent_runs(client: DashboardApiClient) -> None:
+    st.header("Agent Runs")
+    if not _require_token():
+        return
+
+    try:
+        runs = client.list_portfolio_agent_runs()
+    except ApiClientError as exc:
+        st.error(exc.detail)
+        return
+
+    if not runs:
+        st.info(
+            "No agent runs recorded yet. Agent execution defaults to disabled until enabled "
+            "and a live model is configured."
+        )
+        return
+
+    st.dataframe(
+        [
+            {
+                "Started": r["started_at"],
+                "Role": r["agent_role"],
+                "Model": r["model"],
+                "Status": r["status"],
+                "Turns": r["turns_used"],
+                "Est. Cost (USD)": f"${r['total_estimated_cost_usd']}",
+                "Summary / Error": r["output_summary"] or r["error_message"] or "—",
+            }
+            for r in runs
+        ],
+        use_container_width=True,
+        hide_index=True,
+    )
+
+
+def main() -> None:
+    page = _render_sidebar()
+    client = _get_client()
+
+    if page == "Portfolio Overview":
+        _page_portfolio(client)
+    elif page == "Businesses":
+        _page_businesses(client)
+    elif page == "Products & Tasks":
+        _page_products_and_tasks(client)
+    elif page == "Approval Inbox":
+        _page_approvals(client)
+    elif page == "Finance & AI Costs":
+        _page_finance(client)
+    elif page == "Agent Runs":
+        _page_agent_runs(client)
+
+
+if __name__ == "__main__":
+    main()

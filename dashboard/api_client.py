@@ -1,0 +1,203 @@
+"""HTTP client used by the Streamlit dashboard to talk to the FastAPI backend.
+
+The dashboard NEVER connects directly to the database and NEVER holds
+Supabase service-role keys. Every request goes through the backend API with
+the owner's Bearer token.
+"""
+
+from dataclasses import dataclass
+from typing import Any
+
+import httpx
+
+
+class ApiClientError(RuntimeError):
+    def __init__(self, status_code: int, detail: str) -> None:
+        self.status_code = status_code
+        self.detail = detail
+        super().__init__(f"HTTP {status_code}: {detail}")
+
+
+@dataclass
+class DashboardApiClient:
+    base_url: str
+    token: str | None = None
+    timeout: float = 15.0
+    transport: httpx.BaseTransport | None = None
+
+    def _headers(self) -> dict[str, str]:
+        headers = {"Accept": "application/json"}
+        if self.token:
+            headers["Authorization"] = f"Bearer {self.token.strip()}"
+        return headers
+
+    def _request(
+        self,
+        method: str,
+        path: str,
+        *,
+        params: dict[str, Any] | None = None,
+        json_body: dict[str, Any] | None = None,
+    ) -> Any:
+        url = f"{self.base_url.rstrip('/')}{path}"
+        cleaned_params = (
+            {k: v for k, v in params.items() if v is not None and v != ""}
+            if params
+            else None
+        )
+        try:
+            with httpx.Client(
+                timeout=self.timeout, transport=self.transport
+            ) as client:
+                response = client.request(
+                    method,
+                    url,
+                    headers=self._headers(),
+                    params=cleaned_params,
+                    json=json_body,
+                )
+        except httpx.HTTPError as exc:
+            raise ApiClientError(0, f"Could not reach API at {self.base_url}: {exc}") from exc
+
+        if response.status_code >= 400:
+            try:
+                body = response.json()
+                detail = body.get("detail", str(body))
+            except Exception:
+                detail = response.text or response.reason_phrase
+            raise ApiClientError(response.status_code, str(detail))
+        return response.json()
+
+    # --- Health & System ----------------------------------------------------
+
+    def health(self) -> dict[str, Any]:
+        return self._request("GET", "/api/v1/health")
+
+    def get_emergency_stop(self) -> dict[str, Any]:
+        return self._request("GET", "/api/v1/system/emergency-stop")
+
+    def activate_emergency_stop(self, reason: str) -> dict[str, Any]:
+        return self._request(
+            "POST", "/api/v1/system/emergency-stop/activate", json_body={"reason": reason}
+        )
+
+    def clear_emergency_stop(self, reason: str) -> dict[str, Any]:
+        return self._request(
+            "POST", "/api/v1/system/emergency-stop/clear", json_body={"reason": reason}
+        )
+
+    # --- Portfolio & Businesses ---------------------------------------------
+
+    def get_portfolio_overview(self) -> dict[str, Any]:
+        return self._request("GET", "/api/v1/portfolio/overview")
+
+    def list_businesses(self, *, status: str | None = None) -> list[dict[str, Any]]:
+        return self._request("GET", "/api/v1/businesses", params={"status": status})
+
+    def create_business(self, payload: dict[str, Any]) -> dict[str, Any]:
+        return self._request("POST", "/api/v1/businesses", json_body=payload)
+
+    def update_business(self, business_id: str, payload: dict[str, Any]) -> dict[str, Any]:
+        return self._request("PATCH", f"/api/v1/businesses/{business_id}", json_body=payload)
+
+    def pause_business(self, business_id: str, reason: str) -> dict[str, Any]:
+        return self._request(
+            "POST", f"/api/v1/businesses/{business_id}/pause", json_body={"reason": reason}
+        )
+
+    def resume_business(self, business_id: str, reason: str) -> dict[str, Any]:
+        return self._request(
+            "POST", f"/api/v1/businesses/{business_id}/resume", json_body={"reason": reason}
+        )
+
+    # --- Products & Tasks ---------------------------------------------------
+
+    def list_products(self, business_id: str, *, status: str | None = None) -> list[dict[str, Any]]:
+        return self._request(
+            "GET", f"/api/v1/businesses/{business_id}/products", params={"status": status}
+        )
+
+    def create_product(self, business_id: str, payload: dict[str, Any]) -> dict[str, Any]:
+        return self._request(
+            "POST", f"/api/v1/businesses/{business_id}/products", json_body=payload
+        )
+
+    def list_tasks(self, business_id: str, *, status: str | None = None) -> list[dict[str, Any]]:
+        return self._request(
+            "GET", f"/api/v1/businesses/{business_id}/tasks", params={"status": status}
+        )
+
+    def create_task(self, business_id: str, payload: dict[str, Any]) -> dict[str, Any]:
+        return self._request("POST", f"/api/v1/businesses/{business_id}/tasks", json_body=payload)
+
+    def cancel_task(self, business_id: str, task_id: str) -> dict[str, Any]:
+        return self._request(
+            "PATCH",
+            f"/api/v1/businesses/{business_id}/tasks/{task_id}",
+            json_body={"status": "cancelled"},
+        )
+
+    # --- Approvals ----------------------------------------------------------
+
+    def list_approvals(
+        self, *, status: str | None = None, business_id: str | None = None
+    ) -> list[dict[str, Any]]:
+        return self._request(
+            "GET",
+            "/api/v1/approvals",
+            params={"status": status, "business_id": business_id},
+        )
+
+    def request_approval(self, business_id: str, payload: dict[str, Any]) -> dict[str, Any]:
+        return self._request(
+            "POST", f"/api/v1/businesses/{business_id}/approvals", json_body=payload
+        )
+
+    def approve_approval(self, approval_id: str, reason: str) -> dict[str, Any]:
+        return self._request(
+            "POST", f"/api/v1/approvals/{approval_id}/approve", json_body={"reason": reason}
+        )
+
+    def reject_approval(self, approval_id: str, reason: str) -> dict[str, Any]:
+        return self._request(
+            "POST", f"/api/v1/approvals/{approval_id}/reject", json_body={"reason": reason}
+        )
+
+    def execute_approval(self, approval_id: str) -> dict[str, Any]:
+        return self._request("POST", f"/api/v1/approvals/{approval_id}/execute")
+
+    # --- Finance Ledger & AI Usage ------------------------------------------
+
+    def list_financial_entries(
+        self, business_id: str, *, entry_type: str | None = None, currency: str | None = None
+    ) -> list[dict[str, Any]]:
+        return self._request(
+            "GET",
+            f"/api/v1/businesses/{business_id}/finance/entries",
+            params={"entry_type": entry_type, "currency": currency},
+        )
+
+    def record_financial_entry(self, business_id: str, payload: dict[str, Any]) -> dict[str, Any]:
+        return self._request(
+            "POST", f"/api/v1/businesses/{business_id}/finance/entries", json_body=payload
+        )
+
+    def get_finance_summary(self, business_id: str) -> dict[str, Any]:
+        return self._request("GET", f"/api/v1/businesses/{business_id}/finance/summary")
+
+    def get_business_ai_usage_rollup(self, business_id: str) -> dict[str, Any]:
+        return self._request("GET", f"/api/v1/businesses/{business_id}/ai-usage/rollup")
+
+    def get_portfolio_ai_usage_rollup(self) -> dict[str, Any]:
+        return self._request("GET", "/api/v1/portfolio/ai-usage/rollup")
+
+    # --- Agent Runs ---------------------------------------------------------
+
+    def list_portfolio_agent_runs(
+        self, *, business_id: str | None = None, status: str | None = None
+    ) -> list[dict[str, Any]]:
+        return self._request(
+            "GET",
+            "/api/v1/portfolio/agent-runs",
+            params={"business_id": business_id, "status": status},
+        )

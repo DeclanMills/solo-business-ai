@@ -3,10 +3,10 @@
 A central management platform for a portfolio of small businesses run with
 the help of AI agents.
 
-**Current status: Milestone 4, bounded agent execution runtime and safety controls.**
-It builds on Milestones 1–3 by adding the `agent_runs` table (with PostgreSQL RLS), pluggable model and tracing adapters (working offline with no paid credentials required), a bounded task worker enforcing turn-by-turn emergency-stop, per-business pause, cost, turn, timeout, and retry limits, approval handoff for external actions, and owner-only Agent Runs endpoints.
+**Current status: Milestone 5, Streamlit Owner Dashboard.**
+It builds on Milestones 1–4 by adding a standalone Streamlit owner dashboard in `dashboard/` that connects exclusively to the FastAPI backend via HTTP, with views for Portfolio Overview & Emergency Stop controls, Businesses (create/pause/resume/archive), Products & Tasks, Approval Inbox, Actual Finance Ledger vs. Estimated AI Usage Costs, and Agent Runs.
 
-This milestone does not include the Streamlit dashboard or live production deployment. External side-effecting actions remain locked off (`EXTERNAL_ACTIONS_ENABLED=false`).
+External side-effecting actions remain locked off (`EXTERNAL_ACTIONS_ENABLED=false`) and no paid services are required for local use.
 
 ---
 
@@ -135,6 +135,21 @@ Copy the output of the first Python command into `AUTH_JWT_SECRET` in the
 the migration. If PowerShell blocks virtual-environment activation, run
 `Set-ExecutionPolicy -Scope Process -ExecutionPolicy Bypass` once in that
 PowerShell window, then retry the activation command.
+
+## Running the Streamlit Dashboard (Windows PowerShell)
+
+Keep the FastAPI backend running on port 8000 in your first PowerShell window, then open a second PowerShell window:
+
+```powershell
+cd solo-business-ai\backend
+.\.venv\Scripts\Activate.ps1
+python -m app.cli.dev_token --minutes 60
+pip install -r ..\dashboard\requirements.txt
+cd ..\dashboard
+streamlit run app.py
+```
+
+Copy the printed token and paste it into **Owner Bearer Token** in the dashboard sidebar at http://localhost:8501.
 
 ## Running locally with Docker
 

@@ -1,0 +1,3 @@
+# Runtime dependencies for the Solo Business AI Streamlit dashboard (Milestone 5).
+streamlit>=1.38,<2
+httpx>=0.27,<1

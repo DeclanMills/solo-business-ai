@@ -34,6 +34,15 @@ services:
       db:
         condition: service_healthy
 
+  dashboard:
+    build: ./dashboard
+    environment:
+      API_BASE_URL: http://api:8000
+    ports:
+      - "127.0.0.1:8501:8501"
+    depends_on:
+      - api
+
   # Isolated database for running the test suite against PostgreSQL.
   # Data lives in memory (tmpfs) and disappears when the container stops.
   postgres-test:
