@@ -1,0 +1,783 @@
+"""Portfolio Manager orchestration (Milestone 8).
+
+Pipeline (business-type-agnostic)::
+
+    Research -> Portfolio Manager (evaluates, ranks, assigns) -> Product -> Marketing -> Approval Inbox
+
+The Portfolio Manager is the central dispatcher: agents never hand work to each
+other directly. After a Research task completes, the orchestrator queues a
+Portfolio Manager evaluation task. The Portfolio Manager's ``task_assignments``
+decision creates the downstream Product/Marketing tasks with explicit
+dependencies, parent-task lineage and priorities.
+
+Safety rules enforced on every tick
+-----------------------------------
+* Global emergency stop + ``AGENT_EXECUTION_ENABLED`` (fresh DB read).
+* Paused/archived businesses are skipped.
+* Portfolio-wide **daily** and **monthly** estimated AI spend caps: a task is
+  only started if its own cost limit fits inside the remaining budget.
+* Per-task cost/turn/timeout/retry limits (enforced by ``execute_task``).
+* Loop prevention: ``MAX_WORKFLOW_DEPTH``, ``MAX_AGENT_TASKS_PER_BUSINESS_PER_DAY``
+  and ``MAX_ASSIGNMENTS_PER_DECISION``; dependencies may only point backwards.
+* Standing permission ``STANDING_AUTO_HANDOVER_ENABLED`` (default false): when
+  off, every assignment plan waits in the Approval Inbox. External publishing
+  and spending ALWAYS go through the Approval Inbox regardless.
+* Approving an approval resumes the waiting task (marks it completed), which
+  unblocks dependants; rejecting it cancels the task and its dependants.
+"""
+
+from dataclasses import dataclass, field
+from datetime import datetime, timezone
+from decimal import Decimal
+from uuid import UUID
+
+from sqlalchemy import func, select
+from sqlalchemy.orm import Session, aliased
+
+from app.agents.assignments import AssignmentDecision, extract_assignment_decision
+from app.agents.factory import build_model_client, resolve_model_for_provider
+from app.agents.image_client import ImageClient
+from app.agents.models import (
+    AGENT_ROLE_VALUES,
+    AgentModelClient,
+    ModelConfigurationError,
+)
+from app.agents.runtime import TaskNotClaimableError, execute_task
+from app.auth.owner import Owner
+from app.config import Settings
+from app.db.models import (
+    AIUsageCost,
+    AgentRun,
+    Approval,
+    AuditLog,
+    Business,
+    Task,
+)
+from app.db.scope import business_scope, owner_portfolio_scope
+from app.services import emergency_stop
+from app.services.emergency_stop import (
+    CapabilityDisabledError,
+    EmergencyStopActiveError,
+)
+
+UPSTREAM_CONTEXT_CHARS = 6000
+PM_EVALUATION_TASK_TYPE = "portfolio_evaluation"
+ASSIGNMENT_PLAN_ACTION = "task_assignment_plan"
+
+
+# ---------------------------------------------------------------------------
+# Spend caps
+# ---------------------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class SpendStatus:
+    spent_today_usd: Decimal
+    spent_month_usd: Decimal
+    daily_limit_usd: Decimal
+    monthly_limit_usd: Decimal
+
+    @property
+    def daily_remaining_usd(self) -> Decimal:
+        return max(Decimal("0"), self.daily_limit_usd - self.spent_today_usd)
+
+    @property
+    def monthly_remaining_usd(self) -> Decimal:
+        return max(Decimal("0"), self.monthly_limit_usd - self.spent_month_usd)
+
+    def can_afford(self, amount: Decimal) -> bool:
+        return amount <= self.daily_remaining_usd and amount <= self.monthly_remaining_usd
+
+
+def _day_and_month_start(now: datetime) -> tuple[datetime, datetime]:
+    day = now.replace(hour=0, minute=0, second=0, microsecond=0)
+    return day, day.replace(day=1)
+
+
+def _sum_ai_cost_since(session: Session, since: datetime) -> Decimal:
+    total = session.execute(
+        select(func.coalesce(func.sum(AIUsageCost.estimated_cost_usd), 0)).where(
+            AIUsageCost.recorded_at >= since
+        )
+    ).scalar_one()
+    return Decimal(str(total)).quantize(Decimal("0.000001"))
+
+
+def get_spend_status(
+    session: Session, settings: Settings, *, owner: Owner, now: datetime | None = None
+) -> SpendStatus:
+    """Portfolio-wide ESTIMATED AI usage (never actual financial entries)."""
+    now = now or datetime.now(timezone.utc)
+    day_start, month_start = _day_and_month_start(now)
+    with owner_portfolio_scope(session, owner=owner):
+        today = _sum_ai_cost_since(session, day_start)
+        month = _sum_ai_cost_since(session, month_start)
+    return SpendStatus(
+        spent_today_usd=today,
+        spent_month_usd=month,
+        daily_limit_usd=settings.daily_ai_cost_limit_usd,
+        monthly_limit_usd=settings.monthly_ai_cost_limit_usd,
+    )
+
+
+# ---------------------------------------------------------------------------
+# Task selection
+# ---------------------------------------------------------------------------
+
+
+@dataclass
+class TickResult:
+    status: str  # idle | ran | blocked | spend_cap_reached | error
+    message: str
+    business_id: UUID | None = None
+    task_id: UUID | None = None
+    agent_role: str | None = None
+    run_id: UUID | None = None
+    run_status: str | None = None
+    created_task_ids: list[UUID] = field(default_factory=list)
+    cancelled_task_ids: list[UUID] = field(default_factory=list)
+    approval_id: UUID | None = None
+
+
+def resolve_task_role(task: Task) -> str | None:
+    """Map a task to the agent that should run it."""
+    if task.assigned_agent in AGENT_ROLE_VALUES:
+        return task.assigned_agent
+    if task.task_type in AGENT_ROLE_VALUES:
+        return task.task_type
+    if task.task_type == PM_EVALUATION_TASK_TYPE:
+        return "portfolio_manager"
+    return None
+
+
+def _audit(
+    scoped,
+    *,
+    business_id: UUID,
+    event_type: str,
+    target_type: str,
+    target_id: str,
+    details: dict,
+    actor_type: str = "system",
+    actor_id: str = "orchestrator",
+) -> None:
+    scoped.add(
+        AuditLog(
+            business_id=business_id,
+            actor_type=actor_type,
+            actor_id=actor_id,
+            event_type=event_type,
+            target_type=target_type,
+            target_id=target_id,
+            details=details,
+            created_at=datetime.now(timezone.utc),
+        )
+    )
+
+
+def cancel_blocked_dependants(
+    session: Session, *, owner: Owner, business_id: UUID | None = None
+) -> list[UUID]:
+    """Cancel queued tasks whose dependency failed or was cancelled (transitively)."""
+    cancelled: list[UUID] = []
+    while True:
+        dep = aliased(Task)
+        with owner_portfolio_scope(session, owner=owner):
+            stmt = (
+                select(Task.id, Task.business_id, dep.id, dep.status)
+                .join(dep, dep.id == Task.depends_on_task_id)
+                .where(Task.status == "queued", dep.status.in_(("failed", "cancelled")))
+            )
+            if business_id is not None:
+                stmt = stmt.where(Task.business_id == business_id)
+            rows = session.execute(stmt).all()
+        if not rows:
+            return cancelled
+        for task_id, biz_id, dep_id, dep_status in rows:
+            with business_scope(session, biz_id) as scoped:
+                row = scoped.get(Task, task_id)
+                if row is None or row.status != "queued":
+                    continue
+                row.status = "cancelled"
+                row.updated_at = datetime.now(timezone.utc)
+                _audit(
+                    scoped,
+                    business_id=biz_id,
+                    event_type="task.cancelled_dependency_unmet",
+                    target_type="task",
+                    target_id=str(task_id),
+                    details={"depends_on_task_id": str(dep_id), "dependency_status": dep_status},
+                )
+                session.commit()
+            cancelled.append(task_id)
+
+
+def _runnable_tasks_stmt(business_id: UUID | None):
+    dep = aliased(Task)
+    stmt = (
+        select(Task)
+        .join(Business, Business.id == Task.business_id)
+        .outerjoin(dep, dep.id == Task.depends_on_task_id)
+        .where(
+            Task.status == "queued",
+            Business.status.notin_(("paused", "archived")),
+            (Task.depends_on_task_id.is_(None)) | (dep.status == "completed"),
+        )
+        .order_by(Task.priority.desc(), Task.created_at.asc())
+    )
+    if business_id is not None:
+        stmt = stmt.where(Task.business_id == business_id)
+    return stmt
+
+
+def list_runnable_tasks(
+    session: Session, *, owner: Owner, business_id: UUID | None = None, limit: int = 50
+) -> list[Task]:
+    with owner_portfolio_scope(session, owner=owner):
+        return list(session.execute(_runnable_tasks_stmt(business_id).limit(limit)).scalars().all())
+
+
+def _claim_next_runnable(
+    session: Session, *, owner: Owner, business_id: UUID | None, is_pg: bool
+) -> Task | None:
+    with owner_portfolio_scope(session, owner=owner):
+        stmt = _runnable_tasks_stmt(business_id).limit(1)
+        if is_pg:
+            stmt = stmt.with_for_update(skip_locked=True, of=Task)
+        return session.execute(stmt).scalar_one_or_none()
+
+
+# ---------------------------------------------------------------------------
+# Child-task creation with loop prevention
+# ---------------------------------------------------------------------------
+
+
+def _agent_tasks_created_today(session: Session, scoped, business_id: UUID) -> int:
+    day_start, _ = _day_and_month_start(datetime.now(timezone.utc))
+    return int(
+        session.execute(
+            select(func.count())
+            .select_from(Task)
+            .where(
+                Task.business_id == business_id,
+                Task.parent_task_id.is_not(None),
+                Task.created_at >= day_start,
+            )
+        ).scalar_one()
+    )
+
+
+def _loop_guard_ok(
+    session: Session,
+    scoped,
+    settings: Settings,
+    *,
+    business_id: UUID,
+    parent: Task,
+    requested: int,
+) -> tuple[int, str | None]:
+    """Return (allowed_count, refusal_reason)."""
+    depth = parent.workflow_depth + 1
+    if depth > settings.max_workflow_depth:
+        return 0, f"workflow depth {depth} exceeds MAX_WORKFLOW_DEPTH={settings.max_workflow_depth}"
+    created = _agent_tasks_created_today(session, scoped, business_id)
+    remaining = settings.max_agent_tasks_per_business_per_day - created
+    if remaining <= 0:
+        return 0, (
+            "daily agent-created task cap reached "
+            f"(MAX_AGENT_TASKS_PER_BUSINESS_PER_DAY={settings.max_agent_tasks_per_business_per_day})"
+        )
+    if requested > remaining:
+        return remaining, "daily agent-created task cap partially reached"
+    return requested, None
+
+
+def _new_child_task(
+    parent: Task,
+    *,
+    title: str,
+    description: str,
+    role: str,
+    task_type: str,
+    priority: int,
+    depends_on_task_id: UUID | None,
+    now: datetime,
+) -> Task:
+    return Task(
+        business_id=parent.business_id,
+        product_id=parent.product_id,
+        title=title[:200],
+        description=description,
+        task_type=task_type,
+        status="queued",
+        assigned_agent=role,
+        cost_limit_usd=parent.cost_limit_usd,
+        max_turns=parent.max_turns,
+        timeout_seconds=parent.timeout_seconds,
+        retry_limit=parent.retry_limit,
+        retry_count=0,
+        parent_task_id=parent.id,
+        depends_on_task_id=depends_on_task_id,
+        priority=max(0, min(100, priority)),
+        workflow_depth=parent.workflow_depth + 1,
+        created_at=now,
+        updated_at=now,
+    )
+
+
+def create_portfolio_evaluation_task(
+    session: Session, settings: Settings, *, research_task: Task, research_output: str
+) -> Task | None:
+    """Queue a Portfolio Manager evaluation of completed research (Research -> PM)."""
+    business_id = research_task.business_id
+    now = datetime.now(timezone.utc)
+    with business_scope(session, business_id) as scoped:
+        allowed, reason = _loop_guard_ok(
+            session, scoped, settings, business_id=business_id, parent=research_task, requested=1
+        )
+        if allowed < 1:
+            _audit(
+                scoped,
+                business_id=business_id,
+                event_type="orchestrator.loop_guard",
+                target_type="task",
+                target_id=str(research_task.id),
+                details={"reason": reason, "attempted": "portfolio_evaluation"},
+            )
+            session.commit()
+            return None
+        pm_task = _new_child_task(
+            research_task,
+            title=f"Evaluate & assign: {research_task.title}",
+            description=(
+                "Evaluate the completed research below for this business. Decide whether to "
+                "proceed, rank the opportunity, and assign the internal follow-up work "
+                "(product build, then marketing) using a task_assignments block.\n\n"
+                f"Research findings:\n{research_output[:UPSTREAM_CONTEXT_CHARS]}"
+            ),
+            role="portfolio_manager",
+            task_type=PM_EVALUATION_TASK_TYPE,
+            priority=research_task.priority,
+            depends_on_task_id=research_task.id,
+            now=now,
+        )
+        scoped.add(pm_task)
+        session.flush()
+        _audit(
+            scoped,
+            business_id=business_id,
+            event_type="task.auto_handover",
+            target_type="task",
+            target_id=str(pm_task.id),
+            details={
+                "source_task_id": str(research_task.id),
+                "target_role": "portfolio_manager",
+                "workflow_depth": pm_task.workflow_depth,
+            },
+        )
+        session.commit()
+    return pm_task
+
+
+def apply_assignment_decision(
+    session: Session,
+    settings: Settings,
+    *,
+    pm_task: Task,
+    decision: AssignmentDecision,
+    pm_run_status: str,
+) -> tuple[list[UUID], UUID | None]:
+    """Create the Portfolio Manager's assigned tasks; gate them behind approval if required.
+
+    Returns (created_task_ids, approval_id_or_None).
+    """
+    business_id = pm_task.business_id
+    now = datetime.now(timezone.utc)
+    created: list[Task] = []
+    approval_id: UUID | None = None
+
+    with business_scope(session, business_id) as scoped:
+        if decision.decision == "reject" or not decision.assignments:
+            _audit(
+                scoped,
+                business_id=business_id,
+                event_type="orchestrator.opportunity_rejected",
+                target_type="task",
+                target_id=str(pm_task.id),
+                details={"decision": decision.decision, "rationale": decision.rationale},
+                actor_type="agent",
+                actor_id="agent:portfolio_manager",
+            )
+            session.commit()
+            return [], None
+
+        allowed, reason = _loop_guard_ok(
+            session,
+            scoped,
+            settings,
+            business_id=business_id,
+            parent=pm_task,
+            requested=len(decision.assignments),
+        )
+        if reason:
+            _audit(
+                scoped,
+                business_id=business_id,
+                event_type="orchestrator.loop_guard",
+                target_type="task",
+                target_id=str(pm_task.id),
+                details={
+                    "reason": reason,
+                    "requested": len(decision.assignments),
+                    "allowed": allowed,
+                },
+            )
+        upstream = (pm_task.description or "")[:UPSTREAM_CONTEXT_CHARS]
+        for index, assignment in enumerate(decision.assignments[:allowed]):
+            if assignment.depends_on is not None and assignment.depends_on < len(created):
+                depends_on_id = created[assignment.depends_on].id
+            else:
+                depends_on_id = pm_task.id
+            description = (
+                f"{assignment.description}\n\n"
+                f"Portfolio Manager rationale: {decision.rationale or 'n/a'}\n\n"
+                f"Context from the Portfolio Manager evaluation:\n{upstream}"
+            )
+            task_type = "product" if assignment.role == "product" else assignment.role
+            child = _new_child_task(
+                pm_task,
+                title=assignment.title,
+                description=description,
+                role=assignment.role,
+                task_type=task_type,
+                priority=assignment.priority,
+                depends_on_task_id=depends_on_id,
+                now=now,
+            )
+            scoped.add(child)
+            session.flush()
+            created.append(child)
+            _audit(
+                scoped,
+                business_id=business_id,
+                event_type="task.assigned_by_portfolio_manager",
+                target_type="task",
+                target_id=str(child.id),
+                details={
+                    "role": assignment.role,
+                    "priority": child.priority,
+                    "parent_task_id": str(pm_task.id),
+                    "depends_on_task_id": str(depends_on_id),
+                    "workflow_depth": child.workflow_depth,
+                    "index": index,
+                },
+                actor_type="agent",
+                actor_id="agent:portfolio_manager",
+            )
+
+        needs_gate = not settings.standing_auto_handover_enabled and created
+        pm_row = scoped.get(Task, pm_task.id)
+        if needs_gate and pm_row is not None and pm_run_status == "completed":
+            approval = Approval(
+                business_id=business_id,
+                task_id=pm_task.id,
+                action_type=ASSIGNMENT_PLAN_ACTION,
+                summary=(
+                    f"Portfolio Manager proposes {len(created)} internal task(s): "
+                    + "; ".join(f"{t.assigned_agent}: {t.title}" for t in created)
+                    + ". Approve to let the background worker run them."
+                )[:1000],
+                payload={
+                    "task_ids": [str(t.id) for t in created],
+                    "roles": [t.assigned_agent for t in created],
+                    "rationale": decision.rationale,
+                    "internal_only": True,
+                },
+                status="pending",
+                requested_by="agent:portfolio_manager",
+                idempotency_key=f"assignment-plan-{pm_task.id}",
+                execution_status="not_executed",
+                created_at=now,
+            )
+            scoped.add(approval)
+            session.flush()
+            approval_id = approval.id
+            pm_row.status = "awaiting_approval"
+            pm_row.updated_at = now
+            _audit(
+                scoped,
+                business_id=business_id,
+                event_type="approval.requested",
+                target_type="approval",
+                target_id=str(approval.id),
+                details={
+                    "action_type": ASSIGNMENT_PLAN_ACTION,
+                    "task_id": str(pm_task.id),
+                    "standing_auto_handover_enabled": False,
+                },
+                actor_type="agent",
+                actor_id="agent:portfolio_manager",
+            )
+        elif created:
+            _audit(
+                scoped,
+                business_id=business_id,
+                event_type="orchestrator.assignments_auto_queued",
+                target_type="task",
+                target_id=str(pm_task.id),
+                details={
+                    "task_ids": [str(t.id) for t in created],
+                    "standing_auto_handover_enabled": settings.standing_auto_handover_enabled,
+                },
+            )
+        session.commit()
+    return [t.id for t in created], approval_id
+
+
+def _attach_upstream_context(session: Session, task: Task) -> None:
+    """Append the dependency's latest output to the task description before it runs."""
+    if task.depends_on_task_id is None:
+        return
+    with business_scope(session, task.business_id) as scoped:
+        dep = scoped.get(Task, task.depends_on_task_id)
+        latest = session.execute(
+            scoped.select(AgentRun)
+            .where(AgentRun.task_id == task.depends_on_task_id)
+            .order_by(AgentRun.started_at.desc())
+            .limit(1)
+        ).scalar_one_or_none()
+        if dep is None or latest is None or not latest.output_summary:
+            return
+        marker = f"[Upstream output: {dep.id}]"
+        row = scoped.get(Task, task.id)
+        if row is None or (row.description and marker in row.description):
+            return
+        row.description = (
+            (row.description or "")
+            + f"\n\n{marker} from {latest.agent_role} task '{dep.title}':\n"
+            + latest.output_summary[:UPSTREAM_CONTEXT_CHARS]
+        )
+        session.commit()
+        task.description = row.description
+
+
+def handle_post_run(
+    session: Session, settings: Settings, *, task: Task, agent_role: str, run: AgentRun
+) -> tuple[list[UUID], UUID | None]:
+    """Route completed work through the Portfolio Manager."""
+    if agent_role == "research" and run.status == "completed" and run.output_summary:
+        pm_task = create_portfolio_evaluation_task(
+            session, settings, research_task=task, research_output=run.output_summary
+        )
+        return ([pm_task.id] if pm_task else []), None
+
+    if agent_role == "portfolio_manager" and run.status in ("completed", "awaiting_approval"):
+        decision = extract_assignment_decision(
+            run.output_summary, max_assignments=settings.max_assignments_per_decision
+        )
+        if decision is not None:
+            return apply_assignment_decision(
+                session, settings, pm_task=task, decision=decision, pm_run_status=run.status
+            )
+    return [], None
+
+
+# ---------------------------------------------------------------------------
+# One orchestrator tick (used by the background worker and the API)
+# ---------------------------------------------------------------------------
+
+
+def run_orchestrator_tick(
+    session: Session,
+    settings: Settings,
+    *,
+    owner: Owner,
+    model_client: AgentModelClient | None = None,
+    image_client: ImageClient | None = None,
+    business_id: UUID | None = None,
+) -> TickResult:
+    try:
+        emergency_stop.assert_can_claim_task(session, settings)
+    except (EmergencyStopActiveError, CapabilityDisabledError) as exc:
+        return TickResult(status="blocked", message=str(exc))
+
+    cancelled = cancel_blocked_dependants(session, owner=owner, business_id=business_id)
+
+    is_pg = session.get_bind().dialect.name == "postgresql"
+    task = _claim_next_runnable(session, owner=owner, business_id=business_id, is_pg=is_pg)
+    if task is None:
+        session.rollback()
+        return TickResult(
+            status="idle", message="No runnable tasks.", cancelled_task_ids=cancelled
+        )
+
+    biz_id, task_id = task.business_id, task.id
+    role = resolve_task_role(task)
+    if role is None:
+        with business_scope(session, biz_id) as scoped:
+            row = scoped.get(Task, task_id)
+            assert row is not None
+            row.status = "failed"
+            row.updated_at = datetime.now(timezone.utc)
+            _audit(
+                scoped,
+                business_id=biz_id,
+                event_type="task.failed_no_agent_role",
+                target_type="task",
+                target_id=str(task_id),
+                details={"task_type": row.task_type, "assigned_agent": row.assigned_agent},
+            )
+            session.commit()
+        return TickResult(
+            status="error",
+            message=f"Task has no runnable agent role (task_type '{task.task_type}').",
+            business_id=biz_id,
+            task_id=task_id,
+            cancelled_task_ids=cancelled,
+        )
+
+    cost_limit = (
+        task.cost_limit_usd
+        if task.cost_limit_usd is not None
+        else settings.default_task_cost_limit_usd
+    )
+    spend = get_spend_status(session, settings, owner=owner)
+    if not spend.can_afford(Decimal(cost_limit)):
+        session.rollback()
+        return TickResult(
+            status="spend_cap_reached",
+            message=(
+                f"Next task needs up to ${cost_limit} but remaining estimated AI budget is "
+                f"${spend.daily_remaining_usd} today / ${spend.monthly_remaining_usd} this month."
+            ),
+            business_id=biz_id,
+            task_id=task_id,
+            agent_role=role,
+            cancelled_task_ids=cancelled,
+        )
+
+    now = datetime.now(timezone.utc)
+    with business_scope(session, biz_id) as scoped:
+        row = scoped.get(Task, task_id)
+        assert row is not None
+        row.status = "claimed"
+        row.updated_at = now
+        _audit(
+            scoped,
+            business_id=biz_id,
+            event_type="task.claimed",
+            target_type="task",
+            target_id=str(task_id),
+            details={"role": role, "priority": row.priority, "workflow_depth": row.workflow_depth},
+            actor_id="worker",
+        )
+        session.commit()
+
+    _attach_upstream_context(session, task)
+
+    try:
+        client = model_client or build_model_client(settings)
+        model_name = resolve_model_for_provider(settings, role)  # type: ignore[arg-type]
+        run = execute_task(
+            session,
+            settings,
+            business_id=biz_id,
+            task_id=task_id,
+            agent_role=role,  # type: ignore[arg-type]
+            model_client=client,
+            model_override=model_name,
+            image_client=image_client,
+        )
+    except (ModelConfigurationError, TaskNotClaimableError, EmergencyStopActiveError, CapabilityDisabledError) as exc:
+        session.rollback()
+        with business_scope(session, biz_id) as scoped:
+            row = scoped.get(Task, task_id)
+            if row is not None and row.status == "claimed":
+                row.status = "queued"
+                row.updated_at = datetime.now(timezone.utc)
+                session.commit()
+        return TickResult(
+            status="blocked",
+            message=str(exc),
+            business_id=biz_id,
+            task_id=task_id,
+            agent_role=role,
+            cancelled_task_ids=cancelled,
+        )
+
+    with business_scope(session, biz_id) as scoped:
+        fresh_task = scoped.get(Task, task_id)
+    assert fresh_task is not None
+    created_ids, approval_id = handle_post_run(
+        session, settings, task=fresh_task, agent_role=role, run=run
+    )
+    return TickResult(
+        status="ran",
+        message=f"Ran {role} task '{fresh_task.title}' -> {run.status}.",
+        business_id=biz_id,
+        task_id=task_id,
+        agent_role=role,
+        run_id=run.id,
+        run_status=run.status,
+        created_task_ids=created_ids,
+        cancelled_task_ids=cancelled,
+        approval_id=approval_id,
+    )
+
+
+# ---------------------------------------------------------------------------
+# Approval Inbox resume hook
+# ---------------------------------------------------------------------------
+
+
+def on_approval_decided(
+    session: Session, *, approval: Approval, decision: str, owner: Owner
+) -> list[UUID]:
+    """Resume (approved) or cancel (rejected) the task waiting on this approval.
+
+    Returns the ids of tasks whose state changed.
+    """
+    if approval.task_id is None:
+        return []
+    changed: list[UUID] = []
+    now = datetime.now(timezone.utc)
+    with business_scope(session, approval.business_id) as scoped:
+        task = scoped.get(Task, approval.task_id)
+        if task is None or task.status != "awaiting_approval":
+            return []
+        still_pending = session.execute(
+            select(func.count())
+            .select_from(Approval)
+            .where(
+                Approval.business_id == approval.business_id,
+                Approval.task_id == task.id,
+                Approval.status == "pending",
+                Approval.id != approval.id,
+            )
+        ).scalar_one()
+        if decision == "approved":
+            if still_pending:
+                return []
+            task.status = "completed"
+            event = "task.resumed_after_approval"
+        else:
+            task.status = "cancelled"
+            event = "task.cancelled_after_rejection"
+        task.updated_at = now
+        _audit(
+            scoped,
+            business_id=approval.business_id,
+            event_type=event,
+            target_type="task",
+            target_id=str(task.id),
+            details={"approval_id": str(approval.id), "action_type": approval.action_type},
+            actor_type="owner",
+            actor_id=owner.user_id,
+        )
+        session.commit()
+        changed.append(task.id)
+    if decision != "approved":
+        changed.extend(
+            cancel_blocked_dependants(session, owner=owner, business_id=approval.business_id)
+        )
+    return changed

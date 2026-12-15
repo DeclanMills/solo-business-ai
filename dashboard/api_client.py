@@ -245,6 +245,20 @@ class DashboardApiClient:
             },
         )
 
+    # --- Orchestrator & memory (Milestone 8) ---------------------------------
+
+    def get_orchestrator_status(self) -> dict[str, Any]:
+        return self._request("GET", "/api/v1/orchestrator/status")
+
+    def run_orchestrator_tick(self, business_id: str | None = None) -> dict[str, Any]:
+        body = {"business_id": business_id} if business_id else {}
+        return self._request("POST", "/api/v1/orchestrator/tick", json_body=body)
+
+    def list_business_memory(self, business_id: str, *, limit: int = 50) -> list[dict[str, Any]]:
+        return self._request(
+            "GET", f"/api/v1/businesses/{business_id}/memory", params={"limit": limit}
+        )
+
     def download_deliverable_bytes(self, business_id: str, deliverable_id: str) -> bytes:
         url = f"{self.base_url.rstrip('/')}/api/v1/businesses/{business_id}/deliverables/{deliverable_id}/download"
         try:

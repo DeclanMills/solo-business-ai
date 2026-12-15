@@ -2,7 +2,7 @@
 
 Model names are NEVER hardcoded — they are resolved from ``Settings``
 environment variables (``OPENAI_MODEL_PORTFOLIO_MANAGER``,
-``OPENAI_MODEL_RESEARCH``, ``OPENAI_MODEL_PRODUCT``).
+``OPENAI_MODEL_RESEARCH``, ``OPENAI_MODEL_PRODUCT``, ``OPENAI_MODEL_MARKETING``).
 """
 
 from dataclasses import dataclass, field
@@ -12,12 +12,14 @@ from uuid import UUID
 
 from app.config import Settings
 
-AgentRole = Literal["portfolio_manager", "research", "product"]
+AgentRole = Literal["portfolio_manager", "research", "product", "marketing"]
+AGENT_ROLE_VALUES: tuple[str, ...] = ("portfolio_manager", "research", "product", "marketing")
 
 _ROLE_TO_SETTING = {
     "portfolio_manager": "openai_model_portfolio_manager",
     "research": "openai_model_research",
     "product": "openai_model_product",
+    "marketing": "openai_model_marketing",
 }
 
 

@@ -65,6 +65,9 @@ def get_default_registry() -> DeliverableGeneratorRegistry:
         ExcelJobManagerGenerator,
     )
 
+    from app.deliverables.generators.marketing_assets import MarketingAssetsGenerator
+
     registry = DeliverableGeneratorRegistry()
     registry.register(ExcelJobManagerGenerator())
+    registry.register(MarketingAssetsGenerator())
     return registry

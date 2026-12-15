@@ -71,6 +71,7 @@ def _render_sidebar() -> str:
             "Approval Inbox",
             "Finance & AI Costs",
             "Agent Runs",
+            "Orchestrator",
         ],
     )
     return page
@@ -403,7 +404,7 @@ def _page_products_and_tasks(client: DashboardApiClient) -> None:
         if not tasks:
             st.info("No tasks queued for this business yet.")
         else:
-            valid_roles = ["research", "product", "portfolio_manager"]
+            valid_roles = ["research", "product", "portfolio_manager", "marketing"]
             for t in tasks:
                 with st.container(border=True):
                     c1, c2, c3, c4 = st.columns([4, 1.5, 1.4, 1])
@@ -718,6 +719,8 @@ def _page_deliverables(client: DashboardApiClient) -> None:
             )
             try:
                 file_bytes = client.download_deliverable_bytes(biz["id"], d["id"])
+                if d["mime_type"] == "image/png":
+                    c1.image(file_bytes, caption=d["file_name"], width=360)
                 c2.download_button(
                     label="Download",
                     data=file_bytes,
@@ -741,6 +744,93 @@ def _page_deliverables(client: DashboardApiClient) -> None:
                         st.write(f"  - {m}")
 
 
+def _page_orchestrator(client: DashboardApiClient) -> None:
+    st.header("Orchestrator")
+    st.caption(
+        "Research → Portfolio Manager (evaluates, ranks, assigns) → Product → Marketing → "
+        "Approval Inbox. The background worker (`python -m app.agents.worker`) runs these "
+        "steps automatically; you can also run one step here."
+    )
+    if not _require_token():
+        return
+
+    try:
+        status = client.get_orchestrator_status()
+    except ApiClientError as exc:
+        st.error(exc.detail)
+        return
+
+    c1, c2, c3 = st.columns(3)
+    c1.metric(
+        "Estimated AI spend today (USD)",
+        f"${status['spent_today_usd']}",
+        help=f"Daily cap ${status['daily_limit_usd']} · remaining ${status['daily_remaining_usd']}",
+    )
+    c2.metric(
+        "Estimated AI spend this month (USD)",
+        f"${status['spent_month_usd']}",
+        help=f"Monthly cap ${status['monthly_limit_usd']} · remaining ${status['monthly_remaining_usd']}",
+    )
+    c3.metric("Runnable tasks", len(status["runnable_tasks"]))
+    st.write(
+        f"Provider: `{status['agent_provider']}` · Agent execution enabled: "
+        f"`{status['agent_execution_enabled']}` · Standing auto-handover: "
+        f"`{status['standing_auto_handover_enabled']}` · Max workflow depth: "
+        f"`{status['max_workflow_depth']}` · Max agent tasks/business/day: "
+        f"`{status['max_agent_tasks_per_business_per_day']}`"
+    )
+    st.caption(
+        "Estimated AI usage only — never mixed with actual revenue/expenses. "
+        "External publishing and spending always wait in the Approval Inbox."
+    )
+
+    if st.button("Run one orchestrator step", type="primary"):
+        try:
+            res = client.run_orchestrator_tick()
+            msg = f"{res['status']}: {res['message']}"
+            if res["status"] == "ran":
+                st.success(msg)
+            else:
+                st.info(msg)
+            if res.get("approval_id"):
+                st.warning("The Portfolio Manager's plan is waiting in the Approval Inbox.")
+        except ApiClientError as exc:
+            st.warning(exc.detail)
+
+    st.subheader("Runnable queue (priority order)")
+    if not status["runnable_tasks"]:
+        st.info("No runnable tasks. Queue a Research task under Products & Tasks to start.")
+    else:
+        st.dataframe(
+            [
+                {
+                    "title": t["title"],
+                    "agent": t["agent_role"],
+                    "priority": t["priority"],
+                    "depth": t["workflow_depth"],
+                    "business_id": t["business_id"],
+                }
+                for t in status["runnable_tasks"]
+            ],
+            use_container_width=True,
+        )
+
+    st.subheader("Business memory")
+    biz = _select_business(client)
+    if biz is None:
+        return
+    try:
+        memory = client.list_business_memory(biz["id"])
+    except ApiClientError as exc:
+        st.error(exc.detail)
+        return
+    if not memory:
+        st.info("No memory recorded for this business yet.")
+    for m in memory:
+        with st.expander(f"[{m['category']}] {m['title']} — {m['source_agent_role']} · {m['created_at'][:16]}"):
+            st.text(m["content"])
+
+
 def main() -> None:
     page = _render_sidebar()
     client = _get_client()
@@ -759,6 +849,8 @@ def main() -> None:
         _page_finance(client)
     elif page == "Agent Runs":
         _page_agent_runs(client)
+    elif page == "Orchestrator":
+        _page_orchestrator(client)
 
 
 if __name__ == "__main__":

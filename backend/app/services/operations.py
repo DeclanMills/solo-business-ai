@@ -161,12 +161,16 @@ def create_task(
     max_turns: int = 10,
     timeout_seconds: int = 300,
     retry_limit: int = 2,
+    priority: int = 50,
+    depends_on_task_id: UUID | None = None,
 ) -> Task:
     now = datetime.now(timezone.utc)
     try:
         with business_scope(session, business_id) as scoped:
             if product_id is not None and scoped.get(Product, product_id) is None:
                 raise ResourceNotFoundError("Product not found in this business.")
+            if depends_on_task_id is not None and scoped.get(Task, depends_on_task_id) is None:
+                raise ResourceNotFoundError("Dependency task not found in this business.")
 
             task = Task(
                 business_id=business_id,
@@ -183,6 +187,9 @@ def create_task(
                 timeout_seconds=timeout_seconds,
                 retry_limit=retry_limit,
                 retry_count=0,
+                priority=priority,
+                depends_on_task_id=depends_on_task_id,
+                workflow_depth=0,
                 created_at=now,
                 updated_at=now,
             )
@@ -258,6 +265,7 @@ def update_task(
                 "max_turns",
                 "timeout_seconds",
                 "retry_limit",
+                "priority",
             ):
                 if field not in changes:
                     continue

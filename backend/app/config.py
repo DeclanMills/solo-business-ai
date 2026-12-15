@@ -34,6 +34,8 @@ _OPTIONAL_FIELDS = (
     "openai_model_portfolio_manager",
     "openai_model_research",
     "openai_model_product",
+    "openai_model_marketing",
+    "openai_model_image",
     "langfuse_public_key",
     "langfuse_secret_key",
     "langfuse_host",
@@ -81,12 +83,21 @@ class Settings(BaseSettings):
     openai_model_portfolio_manager: str | None = None
     openai_model_research: str | None = None
     openai_model_product: str | None = None
+    openai_model_marketing: str | None = None
     openai_web_search_enabled: bool = True
     openai_web_search_cost_per_call_usd: Decimal = Field(
         Decimal("0.025000"), ge=0, le=5
     )
     openai_input_cost_per_1m_usd: Decimal = Field(Decimal("2.50"), ge=0, le=500)
     openai_output_cost_per_1m_usd: Decimal = Field(Decimal("10.00"), ge=0, le=500)
+
+    # --- Optional OpenAI Image API for Marketing preview images (Milestone 8)
+    # Off by default: preview images are rendered locally with Pillow at zero
+    # cost. When enabled (and AGENT_PROVIDER=openai) each image call is tracked
+    # in ai_usage_costs and counted against task/daily/monthly limits.
+    openai_image_generation_enabled: bool = False
+    openai_model_image: str | None = None
+    openai_image_cost_per_image_usd: Decimal = Field(Decimal("0.040000"), ge=0, le=5)
 
     # --- Langfuse (not used in Milestone 1) --------------------------------
     langfuse_public_key: SecretStr | None = None
@@ -101,6 +112,24 @@ class Settings(BaseSettings):
     default_task_max_turns: int = Field(10, ge=1, le=100)
     default_task_timeout_seconds: int = Field(300, ge=10, le=3600)
     default_task_retry_limit: int = Field(2, ge=0, le=10)
+
+    # --- Portfolio-wide AI spending caps & orchestration (Milestone 8) -----
+    # Estimated AI usage across ALL businesses (ai_usage_costs, UTC windows).
+    # The worker refuses to start a task whose cost limit would push the
+    # estimated spend past either cap.
+    daily_ai_cost_limit_usd: Decimal = Field(Decimal("2.00"), gt=0, le=1000)
+    monthly_ai_cost_limit_usd: Decimal = Field(Decimal("20.00"), gt=0, le=10000)
+    # Loop prevention: maximum hand-over chain length from the root task, and
+    # maximum agent-created tasks per business per UTC day.
+    max_workflow_depth: int = Field(4, ge=1, le=10)
+    max_agent_tasks_per_business_per_day: int = Field(20, ge=1, le=500)
+    max_assignments_per_decision: int = Field(5, ge=1, le=20)
+    worker_poll_interval_seconds: int = Field(15, ge=1, le=3600)
+    # Standing permission: when true, the Portfolio Manager's internal task
+    # assignments are queued immediately. When false (default) every
+    # assignment plan waits in the Approval Inbox first. External publishing
+    # and spending ALWAYS require approval regardless of this flag.
+    standing_auto_handover_enabled: bool = False
 
     # --- Capability locks --------------------------------------------------
     # Both default to False. Agent execution can be opted-in from Milestone 4
@@ -169,6 +198,10 @@ class Settings(BaseSettings):
                 missing.append("OWNER_USER_ID")
             if missing:
                 raise ValueError("Production requires: " + ", ".join(missing))
+        if self.daily_ai_cost_limit_usd > self.monthly_ai_cost_limit_usd:
+            raise ValueError(
+                "DAILY_AI_COST_LIMIT_USD cannot exceed MONTHLY_AI_COST_LIMIT_USD"
+            )
         return self
 
     @property

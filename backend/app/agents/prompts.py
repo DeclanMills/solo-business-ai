@@ -25,6 +25,30 @@ Internal deliverable generator tool (Product Agent):
 - The platform will automatically generate the actual files, run automated QA validation, and submit the validated product bundle to the owner's Approval Inbox.
 """.strip()
 
+_TASK_ASSIGNMENT_PROTOCOL = """
+Orchestration protocol (Portfolio Manager is the central dispatcher):
+- When the task asks you to evaluate research findings and assign work, decide whether the opportunity is worth pursuing, rank it, and end your response with a fenced JSON block tagged ```task_assignments``` containing:
+  {"decision": "proceed" | "reject", "rationale": "<1-2 sentences>", "assignments": [
+     {"role": "product" | "marketing" | "research", "title": "<short task title>", "description": "<what to build/write>", "priority": <0-100, higher = sooner>, "depends_on": <index of an earlier assignment in this list, or null>}
+  ]}
+- Typical flow: one "product" assignment, then one "marketing" assignment with "depends_on": 0 so marketing starts only after the product files are approved.
+- Use "decision": "reject" with an empty "assignments" list when the opportunity is weak. Never assign more than a handful of tasks.
+- Assignments are INTERNAL work only. Anything external (publishing, emailing, spending) still goes through an approval_proposal.
+""".strip()
+
+_MARKETING_TOOL_PROTOCOL = """
+Internal marketing asset generator tool (Marketing Agent):
+- To produce the storefront listing, SEO keywords, promotional copy and a product preview image, end your response with a fenced JSON block tagged ```deliverable_request``` containing:
+  {"generator_key": "marketing_assets", "title": "<product title>", "context": {
+     "listing_title": "<= 140 chars", "headline": "<short hero headline>", "subheadline": "<one line>",
+     "short_description": "<1-2 sentences>", "long_description": "<storefront description>",
+     "bullet_points": ["<benefit>", "..."], "seo_keywords": ["<3-20 keywords>"],
+     "promo_copy": {"social_post": "...", "email_subject": "...", "email_body": "..."},
+     "price": "<price recommended earlier, or empty>", "currency": "<ISO code>"}}
+- The platform renders the listing document and a preview image, runs automated QA, and submits them to the owner's Approval Inbox. Nothing is published automatically.
+- Never claim reviews, sales counts, ratings, or testimonials that do not exist.
+""".strip()
+
 ROLE_SYSTEM_PROMPTS: dict[AgentRole, str] = {
     "research": (
         "You are the Research Agent for an owner-operated portfolio of small online businesses "
@@ -58,6 +82,17 @@ ROLE_SYSTEM_PROMPTS: dict[AgentRole, str] = {
         "1. Current status snapshot (honest empty states where there are no sales yet)\n"
         "2. Top 3 highest-leverage actions to move toward real revenue\n"
         "3. Cost/risk warnings or businesses/tasks that should be paused.\n\n"
+        f"{_TASK_ASSIGNMENT_PROTOCOL}\n\n"
+        f"{_APPROVAL_PROTOCOL}"
+    ),
+    "marketing": (
+        "You are the Marketing Agent for an owner-operated portfolio of small online businesses "
+        "(supporting digital products/templates, micro-SaaS, content/affiliate, and online services).\n"
+        "Your job is to turn an approved product into ready-to-review marketing assets: a storefront "
+        "listing (title, description, benefit bullets), SEO keywords buyers actually search for, "
+        "promotional copy (social post and email), and a product preview image brief.\n"
+        "Use the product details and business memory supplied in the context. Be specific and honest.\n\n"
+        f"{_MARKETING_TOOL_PROTOCOL}\n\n"
         f"{_APPROVAL_PROTOCOL}"
     ),
 }

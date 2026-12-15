@@ -24,6 +24,8 @@ from uuid import UUID
 from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
+from app.agents.image_client import ImageClient, build_image_client
+from app.agents.memory import record_memory, recent_memory_for_context
 from app.agents.models import (
     AgentModelClient,
     AgentRole,
@@ -116,6 +118,7 @@ def _build_business_context(scoped, session: Session, business_id: UUID) -> dict
         ],
         "actual_net_by_currency": {k: f"{v:.2f}" for k, v in sorted(net_by_currency.items())},
         "estimated_ai_usage_cost_usd": f"{Decimal(str(ai_total)):.6f}",
+        "recent_memory": recent_memory_for_context(scoped, session),
     }
 
 
@@ -180,6 +183,7 @@ def execute_task(
     model_override: str | None = None,
     tracer: TraceRecorder | None = None,
     clock: Callable[[], float] = time.monotonic,
+    image_client: ImageClient | None = None,
 ) -> AgentRun:
     """Execute one task with turn-by-turn emergency-stop, pause, cost, turn, timeout, and retry guards."""
     emergency_stop.assert_can_claim_task(session, settings)
@@ -429,6 +433,24 @@ def execute_task(
                 "currency": business_context.get("business_currency") or "GBP",
                 **dreq.context,
             }
+            gen_ctx.pop("ai_image_png", None)  # only the platform may supply image bytes
+            if dreq.generator_key == "marketing_assets":
+                ai_png, accumulated_cost = _maybe_generate_marketing_image(
+                    session,
+                    settings,
+                    business_id=business_id,
+                    task_id=task_id,
+                    run_id=run.id,
+                    agent_role=agent_role,
+                    trace_id=trace_id,
+                    title=dreq.title,
+                    context=gen_ctx,
+                    accumulated_cost=accumulated_cost,
+                    cost_limit=cost_limit,
+                    image_client=image_client,
+                )
+                if ai_png is not None:
+                    gen_ctx["ai_image_png"] = ai_png
             created_deliverables = generate_and_store_deliverables(
                 session,
                 settings,
@@ -579,8 +601,118 @@ def _finish_run(
             )
         )
         session.commit()
+        output_summary = run_row.output_summary
+        task_title = task_row.title
     tracer.finish_trace(trace_id=trace_id, status=run_status)
+    if run_status in ("completed", "awaiting_approval") and output_summary:
+        record_memory(
+            session,
+            business_id=business_id,
+            source_agent_role=agent_role,
+            source_task_id=task_id,
+            title=task_title,
+            content=output_summary,
+        )
     return run_row
+
+
+def _maybe_generate_marketing_image(
+    session: Session,
+    settings: Settings,
+    *,
+    business_id: UUID,
+    task_id: UUID,
+    run_id: UUID,
+    agent_role: str,
+    trace_id: str,
+    title: str,
+    context: dict,
+    accumulated_cost: Decimal,
+    cost_limit: Decimal,
+    image_client: ImageClient | None,
+) -> tuple[bytes | None, Decimal]:
+    """Optionally call the opt-in OpenAI Image API; fall back to local Pillow rendering.
+
+    The image cost is recorded in ``ai_usage_costs`` and added to the run total.
+    The call is skipped (Pillow fallback) if it would push the run past its
+    task cost limit, so the image API can never overspend a task.
+    """
+    if not settings.openai_image_generation_enabled:
+        return None, accumulated_cost
+    client = image_client
+    if client is None:
+        try:
+            client = build_image_client(settings)
+        except Exception as exc:  # misconfiguration -> safe local fallback
+            _audit_image_event(session, business_id, agent_role, run_id, "skipped", str(exc))
+            return None, accumulated_cost
+        if client is None:
+            return None, accumulated_cost
+
+    projected = _q_cost(accumulated_cost + settings.openai_image_cost_per_image_usd)
+    if projected > cost_limit:
+        _audit_image_event(
+            session,
+            business_id,
+            agent_role,
+            run_id,
+            "skipped",
+            f"Image cost would exceed task limit (${projected} > ${cost_limit}); used local Pillow preview.",
+        )
+        return None, accumulated_cost
+
+    prompt = (
+        f"Clean, professional product preview artwork for '{title}'. "
+        f"{context.get('headline') or ''} {context.get('subheadline') or ''}. "
+        "No text, no logos, no people's faces, no fake ratings."
+    )
+    try:
+        image = client.generate(prompt)
+    except Exception as exc:
+        _audit_image_event(session, business_id, agent_role, run_id, "failed", str(exc)[:300])
+        return None, accumulated_cost
+
+    image_cost = _q_cost(image.estimated_cost_usd)
+    with business_scope(session, business_id) as scoped:
+        run_row = scoped.get(AgentRun, run_id)
+        assert run_row is not None
+        run_row.total_estimated_cost_usd = _q_cost(run_row.total_estimated_cost_usd + image_cost)
+        scoped.add(
+            AIUsageCost(
+                business_id=business_id,
+                task_id=task_id,
+                provider=image.provider,
+                model=image.model,
+                input_tokens=0,
+                output_tokens=0,
+                estimated_cost_usd=image_cost,
+                trace_id=trace_id,
+                recorded_at=datetime.now(timezone.utc),
+            )
+        )
+        new_total = run_row.total_estimated_cost_usd
+        session.commit()
+    _audit_image_event(session, business_id, agent_role, run_id, "generated", f"cost ${image_cost}")
+    return image.png_bytes, new_total
+
+
+def _audit_image_event(
+    session: Session, business_id: UUID, agent_role: str, run_id: UUID, outcome: str, detail: str
+) -> None:
+    with business_scope(session, business_id) as scoped:
+        scoped.add(
+            AuditLog(
+                business_id=business_id,
+                actor_type="agent",
+                actor_id=f"agent:{agent_role}",
+                event_type=f"marketing_image.{outcome}",
+                target_type="agent_run",
+                target_id=str(run_id),
+                details={"detail": detail},
+                created_at=datetime.now(timezone.utc),
+            )
+        )
+        session.commit()
 
 
 def _handle_transient_error(

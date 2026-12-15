@@ -20,6 +20,7 @@ from app.db.models import (
     AIUsageCost,
     AgentRun,
     Approval,
+    BusinessMemory,
     Deliverable,
     FinancialEntry,
     Product,
@@ -40,6 +41,7 @@ BUSINESS_TABLES = (
     "ai_usage_costs",
     "agent_runs",
     "deliverables",
+    "business_memory",
 )
 
 
@@ -70,7 +72,7 @@ def pg_rls_setup(app, db_session):
     db_session.execute(
         text(
             f"GRANT SELECT, INSERT, UPDATE, DELETE ON "
-            f"businesses, products, tasks, approvals, financial_entries, ai_usage_costs, agent_runs, deliverables "
+            f"businesses, products, tasks, approvals, financial_entries, ai_usage_costs, agent_runs, deliverables, business_memory "
             f"TO {RLS_ROLE}"
         )
     )
@@ -161,6 +163,15 @@ def pg_rls_setup(app, db_session):
                         validation_report={"passed": True, "checks": []},
                         approval_status="draft",
                         metadata_json={},
+                    ),
+                    BusinessMemory(
+                        business_id=biz.id,
+                        source_task_id=task.id,
+                        source_agent_role="research",
+                        category="research_finding",
+                        title=f"Memory {biz.slug}",
+                        content="finding",
+                        created_at=now,
                     ),
                 ]
             )

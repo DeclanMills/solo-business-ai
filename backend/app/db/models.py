@@ -43,7 +43,14 @@ APPROVAL_STATUSES = ("pending", "approved", "rejected", "expired")
 APPROVAL_EXECUTION_STATUSES = ("not_executed", "executed", "blocked", "failed")
 FINANCIAL_ENTRY_TYPES = ("revenue", "expense")
 FINANCIAL_ENTRY_SOURCES = ("manual", "import")
-AGENT_ROLES = ("portfolio_manager", "research", "product")
+AGENT_ROLES = ("portfolio_manager", "research", "product", "marketing")
+MEMORY_CATEGORIES = (
+    "research_finding",
+    "portfolio_decision",
+    "product_decision",
+    "marketing_asset",
+    "owner_note",
+)
 AGENT_RUN_STATUSES = (
     "running",
     "completed",
@@ -163,6 +170,15 @@ class Task(Base):
     timeout_seconds: Mapped[int] = mapped_column(sa.Integer, nullable=False, default=300)
     retry_limit: Mapped[int] = mapped_column(sa.Integer, nullable=False, default=2)
     retry_count: Mapped[int] = mapped_column(sa.Integer, nullable=False, default=0)
+    # Milestone 8: lineage, dependency, priority and loop-prevention depth.
+    parent_task_id: Mapped[uuid.UUID | None] = mapped_column(sa.Uuid, index=True)
+    depends_on_task_id: Mapped[uuid.UUID | None] = mapped_column(sa.Uuid, index=True)
+    priority: Mapped[int] = mapped_column(
+        sa.Integer, nullable=False, default=50, server_default="50", index=True
+    )
+    workflow_depth: Mapped[int] = mapped_column(
+        sa.Integer, nullable=False, default=0, server_default="0"
+    )
     created_at: Mapped[datetime] = mapped_column(
         sa.DateTime(timezone=True), nullable=False, server_default=sa.func.now()
     )
@@ -294,7 +310,7 @@ class AgentRun(Base):
             ondelete="RESTRICT",
         ),
         sa.CheckConstraint(
-            "agent_role IN ('portfolio_manager', 'research', 'product')",
+            "agent_role IN ('portfolio_manager', 'research', 'product', 'marketing')",
             name="ck_agent_runs_role",
         ),
         sa.CheckConstraint(
@@ -395,6 +411,38 @@ class Deliverable(Base):
     metadata_json: Mapped[dict[str, Any]] = mapped_column(
         JSONType, nullable=False, default=dict
     )
+    created_at: Mapped[datetime] = mapped_column(
+        sa.DateTime(timezone=True), nullable=False, server_default=sa.func.now(), index=True
+    )
+
+
+class BusinessMemory(Base):
+    """Business-scoped long-term memory written by agents (Milestone 8)."""
+
+    __tablename__ = "business_memory"
+    __table_args__ = (
+        sa.ForeignKeyConstraint(
+            ["source_task_id", "business_id"],
+            ["tasks.id", "tasks.business_id"],
+            name="fk_business_memory_task_same_business",
+            ondelete="RESTRICT",
+        ),
+        sa.CheckConstraint(
+            "category IN ('research_finding', 'portfolio_decision', "
+            "'product_decision', 'marketing_asset', 'owner_note')",
+            name="ck_business_memory_category",
+        ),
+    )
+
+    id: Mapped[uuid.UUID] = mapped_column(sa.Uuid, primary_key=True, default=uuid.uuid4)
+    business_id: Mapped[uuid.UUID] = mapped_column(
+        sa.Uuid, sa.ForeignKey("businesses.id", ondelete="RESTRICT"), nullable=False, index=True
+    )
+    source_task_id: Mapped[uuid.UUID | None] = mapped_column(sa.Uuid, index=True)
+    source_agent_role: Mapped[str] = mapped_column(sa.String(64), nullable=False)
+    category: Mapped[str] = mapped_column(sa.String(64), nullable=False)
+    title: Mapped[str] = mapped_column(sa.String(200), nullable=False)
+    content: Mapped[str] = mapped_column(sa.Text, nullable=False)
     created_at: Mapped[datetime] = mapped_column(
         sa.DateTime(timezone=True), nullable=False, server_default=sa.func.now(), index=True
     )

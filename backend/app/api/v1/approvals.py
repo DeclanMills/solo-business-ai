@@ -8,6 +8,7 @@ from fastapi import APIRouter, Depends, HTTPException, Query, Response, status
 from pydantic import BaseModel, ConfigDict, Field, StringConstraints
 from sqlalchemy.orm import Session
 
+from app.agents.orchestrator import on_approval_decided
 from app.api.deps import get_app_settings, get_db
 from app.auth.owner import Owner, require_owner
 from app.auth.permissions import (
@@ -162,6 +163,8 @@ def approve_request(
     except ApprovalStateError as exc:
         raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(exc)) from None
     _sync_deliverable_status(db, business_id=approval.business_id, approval_id=approval.id, new_status="approved")
+    # Milestone 8: resume the waiting task so the worker can run downstream tasks.
+    on_approval_decided(db, approval=approval, decision="approved", owner=owner)
     return ApprovalResponse.model_validate(approval)
 
 
@@ -183,6 +186,7 @@ def reject_request(
     except ApprovalStateError as exc:
         raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(exc)) from None
     _sync_deliverable_status(db, business_id=approval.business_id, approval_id=approval.id, new_status="rejected")
+    on_approval_decided(db, approval=approval, decision="rejected", owner=owner)
     return ApprovalResponse.model_validate(approval)
 
 

@@ -53,6 +53,8 @@ class TaskCreate(BaseModel):
     max_turns: int = Field(default=10, ge=1, le=100)
     timeout_seconds: int = Field(default=300, ge=10, le=3600)
     retry_limit: int = Field(default=2, ge=0, le=10)
+    priority: int = Field(default=50, ge=0, le=100)
+    depends_on_task_id: UUID | None = None
 
 
 class TaskUpdate(BaseModel):
@@ -66,6 +68,7 @@ class TaskUpdate(BaseModel):
     max_turns: int | None = Field(default=None, ge=1, le=100)
     timeout_seconds: int | None = Field(default=None, ge=10, le=3600)
     retry_limit: int | None = Field(default=None, ge=0, le=10)
+    priority: int | None = Field(default=None, ge=0, le=100)
 
 
 class TaskResponse(BaseModel):
@@ -84,6 +87,10 @@ class TaskResponse(BaseModel):
     timeout_seconds: int
     retry_limit: int
     retry_count: int
+    parent_task_id: UUID | None
+    depends_on_task_id: UUID | None
+    priority: int
+    workflow_depth: int
     created_at: datetime
     updated_at: datetime
 
@@ -108,6 +115,8 @@ def create_task(
             max_turns=body.max_turns,
             timeout_seconds=body.timeout_seconds,
             retry_limit=body.retry_limit,
+            priority=body.priority,
+            depends_on_task_id=body.depends_on_task_id,
         )
     except ResourceNotFoundError as exc:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from None

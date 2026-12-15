@@ -1,4 +1,5 @@
-# Local stack: PostgreSQL + backend API. No external or paid services.
+# Local stack: PostgreSQL + backend API + background worker + dashboard.
+# No external or paid services.
 #
 #   docker compose up --build                       # API on http://localhost:8000
 #   docker compose --profile test up -d postgres-test   # throwaway test database
@@ -33,6 +34,22 @@ services:
     depends_on:
       db:
         condition: service_healthy
+
+  # Milestone 8: standalone background worker (Portfolio Manager orchestrator).
+  # Runs without the dashboard; all state lives in PostgreSQL. It still obeys the
+  # emergency stop, AGENT_EXECUTION_ENABLED, spend caps and the Approval Inbox.
+  worker:
+    build: ./backend
+    env_file: .env
+    environment:
+      DATABASE_URL: postgresql://${POSTGRES_USER:-solo}:${POSTGRES_PASSWORD}@db:5432/${POSTGRES_DB:-solo_business}
+    command: ["python", "-m", "app.agents.worker"]
+    restart: unless-stopped
+    depends_on:
+      db:
+        condition: service_healthy
+      api:
+        condition: service_started
 
   dashboard:
     build: ./dashboard

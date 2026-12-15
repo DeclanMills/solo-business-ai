@@ -3,8 +3,8 @@
 A central management platform for a portfolio of small businesses run with
 the help of AI agents.
 
-**Current status: Milestone 7, Extensible Deliverables, Automated Excel Workbook Generation & QA, and Research-to-Product Handover.**
-It builds on Milestones 1–6 by adding a business-scoped `deliverables` table (version history, SHA-256 checksums, QA validation reports, approval sync, and PostgreSQL RLS), an extensible `DeliverableGeneratorRegistry`, the customer-ready `excel_job_manager` generator (producing both Blank and Worked-Example `.xlsx` workbooks with live formulas, UK VAT On/Off toggle, partial payments, automatic OVERDUE highlighting, dropdowns, and Dashboard KPIs), automated QA validation with explicit manual compatibility checklists, agent-driven deliverable generation, automated Research → Product handover (plus manual one-click handover), optional product pricing (recommended by the Research Agent), quick-fill task presets, and the Streamlit **Deliverables** download view.
+**Current status: Milestone 8, Portfolio Manager Orchestration, Background Worker & Marketing Agent.**
+Milestone 8 makes the Portfolio Manager the central dispatcher: `Research → Portfolio Manager (evaluates, ranks, assigns) → Product → Marketing → Approval Inbox`. It adds task lineage (parent task, dependency, priority, workflow depth), a standalone PostgreSQL-backed background worker, portfolio-wide daily and monthly estimated AI spend caps on top of per-task limits, loop-prevention caps, a Marketing Agent (storefront listing, SEO keywords, promo copy and a PNG preview image rendered locally with Pillow, or optionally with the OpenAI Image API), business-scoped persistent memory (`business_memory`, PostgreSQL RLS), and an **Orchestrator** dashboard page. Milestones 1–7 (schema/RLS, approval governance, bounded runtime, dashboard, live/mock agents, deliverables + QA) remain unchanged.
 
 External publishing remains locked off (`EXTERNAL_ACTIONS_ENABLED=false`) and offline mock mode remains the default (`AGENT_PROVIDER=mock`).
 
@@ -164,6 +164,10 @@ By default, `AGENT_PROVIDER=mock` and `AGENT_EXECUTION_ENABLED=false`, so no mon
    OPENAI_MODEL_RESEARCH=gpt-6-luna
    OPENAI_MODEL_PRODUCT=gpt-6.1-sol
    OPENAI_MODEL_PORTFOLIO_MANAGER=gpt-6.1-sol
+   OPENAI_MODEL_MARKETING=gpt-6.1-sol
+   # Optional, off by default: OpenAI Image API for marketing previews
+   # OPENAI_IMAGE_GENERATION_ENABLED=true
+   # OPENAI_MODEL_IMAGE=gpt-image-2
    OPENAI_WEB_SEARCH_ENABLED=true
    OPENAI_WEB_SEARCH_COST_PER_CALL_USD=0.025000
    DEFAULT_TASK_COST_LIMIT_USD=0.50
@@ -171,6 +175,46 @@ By default, `AGENT_PROVIDER=mock` and `AGENT_EXECUTION_ENABLED=false`, so no mon
 3. Restart the FastAPI backend (`uvicorn app.main:create_app --factory --reload --port 8000`).
 4. In the Streamlit dashboard (**Portfolio Overview**), explicitly clear the Global Emergency Stop with a reason.
 5. Queue a task under **Products & Tasks** and click **Run Task**. Any proposed external action (publishing, launching, spending) stops in **Approval Inbox** (`awaiting_approval`) and never executes automatically.
+
+## Portfolio Manager orchestration & background worker (Milestone 8)
+
+How work flows:
+
+1. You queue a **Research** task (Products & Tasks).
+2. When it completes, the orchestrator queues a **Portfolio Manager** evaluation task containing the research findings.
+3. The Portfolio Manager decides `proceed` or `reject`, ranks the work and assigns follow-up tasks (normally **Product**, then **Marketing**, which depends on Product).
+4. With `STANDING_AUTO_HANDOVER_ENABLED=false` (default) the assignment plan waits in the **Approval Inbox**. Approving it lets the worker run the assigned tasks; rejecting it cancels them.
+5. Product and Marketing deliverables always stop in the Approval Inbox. The worker continues to the next dependent task only after you approve.
+
+Run the worker (second PowerShell window, from `solo-business-ai\backend`, venv active):
+
+```powershell
+python -m app.agents.worker
+```
+
+Run a single step and exit:
+
+```powershell
+python -m app.agents.worker --once
+```
+
+Stop it with Ctrl+C. All state lives in the database, so restarting is safe. The dashboard **Orchestrator** page shows spend vs caps, the runnable queue, business memory, and has a **Run one orchestrator step** button (same code path, for when the worker is not running). With Docker, `docker compose up` also starts a `worker` service.
+
+Safety limits (all in `.env`; see `.env.example`):
+
+| Setting | Default | Purpose |
+|---|---|---|
+| `DAILY_AI_COST_LIMIT_USD` | `2.00` | Portfolio-wide estimated AI spend cap per UTC day |
+| `MONTHLY_AI_COST_LIMIT_USD` | `20.00` | Portfolio-wide estimated AI spend cap per calendar month |
+| `DEFAULT_TASK_COST_LIMIT_USD` | per-task | A task only starts if its own limit fits in the remaining daily and monthly budget |
+| `MAX_WORKFLOW_DEPTH` | `4` | Stops handover chains from growing without limit |
+| `MAX_AGENT_TASKS_PER_BUSINESS_PER_DAY` | `20` | Caps agent-created tasks per business per day |
+| `MAX_ASSIGNMENTS_PER_DECISION` | `5` | Caps tasks one Portfolio Manager decision can create |
+| `WORKER_POLL_INTERVAL_SECONDS` | `15` | Idle wait between worker checks |
+| `STANDING_AUTO_HANDOVER_ENABLED` | `false` | Standing permission for routine **internal** assignments only; external publishing and spending always need approval |
+| `OPENAI_IMAGE_GENERATION_ENABLED` | `false` | Opt-in OpenAI Image API for marketing previews (cost recorded as estimated AI usage; skipped if it would exceed the task limit). Requires `OPENAI_MODEL_IMAGE` |
+
+The worker also obeys the global emergency stop, `AGENT_EXECUTION_ENABLED`, and paused/archived businesses on every step. Dependencies can only point to earlier tasks in the same business, so plans cannot loop.
 
 ## Running locally with Docker
 
@@ -206,7 +250,7 @@ from scratch using the real migrations.
 
 ---
 
-## API (Milestones 1–4)
+## API (Milestones 1–8, main endpoints)
 
 | Method | Path | Auth | Purpose |
 |---|---|---|---|
@@ -234,6 +278,9 @@ from scratch using the real migrations.
 | GET | `/api/v1/businesses/{business_id}/agent-runs` | owner | List or fetch bounded agent execution runs for a business |
 | GET | `/api/v1/portfolio/agent-runs` | owner | Owner-level list of agent runs across all businesses |
 | GET | `/api/v1/portfolio/overview` | owner | Explicitly authorised owner-level portfolio view across all businesses |
+| GET | `/api/v1/orchestrator/status` | owner | Estimated AI spend vs daily/monthly caps, limits, and the runnable task queue |
+| POST | `/api/v1/orchestrator/tick` | owner | Run one orchestrator step (same logic as the background worker) |
+| GET | `/api/v1/businesses/{business_id}/memory` | owner | Business-scoped persistent agent memory |
 
 ---
 

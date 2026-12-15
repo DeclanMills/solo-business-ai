@@ -32,7 +32,7 @@ router = APIRouter(tags=["agent-runs"])
 
 
 class RunTaskRequest(BaseModel):
-    agent_role: Literal["research", "product", "portfolio_manager"] = "research"
+    agent_role: Literal["research", "product", "portfolio_manager", "marketing"] = "research"
     auto_handover: bool = False
 
 
