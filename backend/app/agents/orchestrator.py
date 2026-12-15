@@ -3,6 +3,8 @@
 Pipeline (business-type-agnostic)::
 
     Research -> Portfolio Manager (evaluates, ranks, assigns) -> Product -> Marketing -> Approval Inbox
+    Finance (deterministic report, no LLM) -> memory + every agent's context
+    Growth (reviews actual performance) -> Portfolio Manager (decides) -> new work
 
 The Portfolio Manager is the central dispatcher: agents never hand work to each
 other directly. After a Research task completes, the orchestrator queues a
@@ -16,6 +18,9 @@ Safety rules enforced on every tick
 * Paused/archived businesses are skipped.
 * Portfolio-wide **daily** and **monthly** estimated AI spend caps: a task is
   only started if its own cost limit fits inside the remaining budget.
+* Per-business **monthly** estimated AI budget (``businesses.monthly_budget_usd``,
+  optional): tasks of a business whose remaining budget cannot cover the task's
+  cost limit are skipped so other businesses keep running.
 * Per-task cost/turn/timeout/retry limits (enforced by ``execute_task``).
 * Loop prevention: ``MAX_WORKFLOW_DEPTH``, ``MAX_AGENT_TASKS_PER_BUSINESS_PER_DAY``
   and ``MAX_ASSIGNMENTS_PER_DECISION``; dependencies may only point backwards.
@@ -37,8 +42,10 @@ from sqlalchemy.orm import Session, aliased
 from app.agents.assignments import AssignmentDecision, extract_assignment_decision
 from app.agents.factory import build_model_client, resolve_model_for_provider
 from app.agents.image_client import ImageClient
+from app.agents.growth import extract_growth_proposals, render_proposals_for_pm
 from app.agents.models import (
     AGENT_ROLE_VALUES,
+    DETERMINISTIC_ROLES,
     AgentModelClient,
     ModelConfigurationError,
 )
@@ -117,6 +124,89 @@ def get_spend_status(
         spent_month_usd=month,
         daily_limit_usd=settings.daily_ai_cost_limit_usd,
         monthly_limit_usd=settings.monthly_ai_cost_limit_usd,
+    )
+
+
+@dataclass(frozen=True)
+class BusinessBudgetStatus:
+    """One business's ESTIMATED AI usage this month vs. its own monthly budget."""
+
+    business_id: UUID
+    business_name: str
+    business_status: str
+    monthly_budget_usd: Decimal | None
+    spent_month_usd: Decimal
+
+    @property
+    def monthly_remaining_usd(self) -> Decimal | None:
+        if self.monthly_budget_usd is None:
+            return None
+        return max(Decimal("0"), self.monthly_budget_usd - self.spent_month_usd)
+
+    @property
+    def budget_reached(self) -> bool:
+        remaining = self.monthly_remaining_usd
+        return remaining is not None and remaining <= 0
+
+    def can_afford(self, amount: Decimal) -> bool:
+        remaining = self.monthly_remaining_usd
+        return remaining is None or amount <= remaining
+
+
+def _business_month_spend(
+    session: Session, month_start: datetime, business_ids: list[UUID] | None = None
+) -> dict[UUID, Decimal]:
+    stmt = (
+        select(
+            AIUsageCost.business_id,
+            func.coalesce(func.sum(AIUsageCost.estimated_cost_usd), 0),
+        )
+        .where(AIUsageCost.recorded_at >= month_start)
+        .group_by(AIUsageCost.business_id)
+    )
+    if business_ids is not None:
+        stmt = stmt.where(AIUsageCost.business_id.in_(business_ids))
+    return {
+        biz_id: Decimal(str(total)).quantize(Decimal("0.000001"))
+        for biz_id, total in session.execute(stmt).all()
+    }
+
+
+def get_business_budget_statuses(
+    session: Session,
+    *,
+    owner: Owner,
+    business_ids: list[UUID] | None = None,
+    now: datetime | None = None,
+) -> dict[UUID, BusinessBudgetStatus]:
+    """Per-business ESTIMATED AI usage this month (never actual financial entries)."""
+    now = now or datetime.now(timezone.utc)
+    _, month_start = _day_and_month_start(now)
+    with owner_portfolio_scope(session, owner=owner):
+        stmt = select(Business.id, Business.name, Business.status, Business.monthly_budget_usd)
+        if business_ids is not None:
+            stmt = stmt.where(Business.id.in_(business_ids))
+        businesses = session.execute(stmt.order_by(Business.name)).all()
+        spent = _business_month_spend(session, month_start, business_ids)
+    return {
+        biz_id: BusinessBudgetStatus(
+            business_id=biz_id,
+            business_name=name,
+            business_status=status,
+            monthly_budget_usd=budget,
+            spent_month_usd=spent.get(biz_id, Decimal("0.000000")),
+        )
+        for biz_id, name, status, budget in businesses
+    }
+
+
+def task_cost_limit(task: Task, settings: Settings) -> Decimal:
+    if resolve_task_role(task) in DETERMINISTIC_ROLES:
+        return Decimal("0")  # Finance Agent never calls a model, so it never spends.
+    return Decimal(
+        task.cost_limit_usd
+        if task.cost_limit_usd is not None
+        else settings.default_task_cost_limit_usd
     )
 
 
@@ -237,14 +327,90 @@ def list_runnable_tasks(
         return list(session.execute(_runnable_tasks_stmt(business_id).limit(limit)).scalars().all())
 
 
+CLAIM_CANDIDATE_BATCH = 50
+
+
+@dataclass(frozen=True)
+class BudgetBlocked:
+    """Plain snapshot (no ORM objects) of runnable work skipped for business budget."""
+
+    business_id: UUID
+    task_id: UUID
+    agent_role: str | None
+    business_name: str
+    monthly_budget_usd: Decimal | None
+    monthly_remaining_usd: Decimal | None
+    cost_limit_usd: Decimal
+    blocked_business_names: tuple[str, ...]
+
+
 def _claim_next_runnable(
-    session: Session, *, owner: Owner, business_id: UUID | None, is_pg: bool
-) -> Task | None:
-    with owner_portfolio_scope(session, owner=owner):
-        stmt = _runnable_tasks_stmt(business_id).limit(1)
-        if is_pg:
-            stmt = stmt.with_for_update(skip_locked=True, of=Task)
-        return session.execute(stmt).scalar_one_or_none()
+    session: Session,
+    settings: Settings,
+    *,
+    owner: Owner,
+    business_id: UUID | None,
+    is_pg: bool,
+) -> tuple[Task | None, BudgetBlocked | None]:
+    """Pick the highest-priority runnable task whose business budget can cover it.
+
+    Candidates are scanned in priority order in batches until an affordable one
+    is found, so a long queue from an over-budget business can never starve
+    other businesses. Returns ``(task, blocked)`` where ``blocked`` describes the
+    first skipped candidate when no affordable task exists.
+    """
+    budgets = {
+        b.business_id: b for b in get_business_budget_statuses(session, owner=owner).values()
+    }
+    first_blocked: tuple[Task, BusinessBudgetStatus, Decimal] | None = None
+    blocked_names: set[str] = set()
+    offset = 0
+    while True:
+        with owner_portfolio_scope(session, owner=owner):
+            candidates = list(
+                session.execute(
+                    _runnable_tasks_stmt(business_id)
+                    .order_by(Task.id.asc())
+                    .offset(offset)
+                    .limit(CLAIM_CANDIDATE_BATCH)
+                ).scalars().all()
+            )
+        if not candidates:
+            break
+        offset += len(candidates)
+        for cand in candidates:
+            budget = budgets.get(cand.business_id)
+            cost = task_cost_limit(cand, settings)
+            if budget is not None and not budget.can_afford(cost):
+                blocked_names.add(budget.business_name)
+                if first_blocked is None:
+                    first_blocked = (cand, budget, cost)
+                continue
+            if not is_pg:
+                return cand, None
+            with owner_portfolio_scope(session, owner=owner):
+                locked = session.execute(
+                    _runnable_tasks_stmt(None)
+                    .where(Task.id == cand.id)
+                    .with_for_update(skip_locked=True, of=Task)
+                ).scalar_one_or_none()
+            if locked is not None:
+                return locked, None
+        if len(candidates) < CLAIM_CANDIDATE_BATCH:
+            break
+    if first_blocked is None:
+        return None, None
+    task, budget, cost = first_blocked
+    return None, BudgetBlocked(
+        business_id=task.business_id,
+        task_id=task.id,
+        agent_role=resolve_task_role(task),
+        business_name=budget.business_name,
+        monthly_budget_usd=budget.monthly_budget_usd,
+        monthly_remaining_usd=budget.monthly_remaining_usd,
+        cost_limit_usd=cost,
+        blocked_business_names=tuple(sorted(blocked_names)),
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -326,9 +492,20 @@ def _new_child_task(
 
 
 def create_portfolio_evaluation_task(
-    session: Session, settings: Settings, *, research_task: Task, research_output: str
+    session: Session,
+    settings: Settings,
+    *,
+    research_task: Task,
+    research_output: str,
+    title: str | None = None,
+    description: str | None = None,
+    attempted: str = "portfolio_evaluation",
 ) -> Task | None:
-    """Queue a Portfolio Manager evaluation of completed research (Research -> PM)."""
+    """Queue a Portfolio Manager evaluation of completed upstream work.
+
+    Used for Research -> PM and Growth -> PM. ``research_task`` is the upstream
+    (parent) task whatever its role.
+    """
     business_id = research_task.business_id
     now = datetime.now(timezone.utc)
     with business_scope(session, business_id) as scoped:
@@ -342,14 +519,15 @@ def create_portfolio_evaluation_task(
                 event_type="orchestrator.loop_guard",
                 target_type="task",
                 target_id=str(research_task.id),
-                details={"reason": reason, "attempted": "portfolio_evaluation"},
+                details={"reason": reason, "attempted": attempted},
             )
             session.commit()
             return None
         pm_task = _new_child_task(
             research_task,
-            title=f"Evaluate & assign: {research_task.title}",
-            description=(
+            title=title or f"Evaluate & assign: {research_task.title}",
+            description=description
+            or (
                 "Evaluate the completed research below for this business. Decide whether to "
                 "proceed, rank the opportunity, and assign the internal follow-up work "
                 "(product build, then marketing) using a task_assignments block.\n\n"
@@ -371,6 +549,7 @@ def create_portfolio_evaluation_task(
             target_id=str(pm_task.id),
             details={
                 "source_task_id": str(research_task.id),
+                "source_role": research_task.assigned_agent or research_task.task_type,
                 "target_role": "portfolio_manager",
                 "workflow_depth": pm_task.workflow_depth,
             },
@@ -571,6 +750,38 @@ def handle_post_run(
         )
         return ([pm_task.id] if pm_task else []), None
 
+    if agent_role == "growth" and run.status == "completed" and run.output_summary:
+        proposals = extract_growth_proposals(run.output_summary)
+        if proposals is None or not proposals.proposals:
+            with business_scope(session, task.business_id) as scoped:
+                _audit(
+                    scoped,
+                    business_id=task.business_id,
+                    event_type="orchestrator.growth_no_proposals",
+                    target_type="task",
+                    target_id=str(task.id),
+                    details={"parsed": proposals is not None},
+                )
+                session.commit()
+            return [], None
+        rendered = render_proposals_for_pm(proposals)
+        pm_task = create_portfolio_evaluation_task(
+            session,
+            settings,
+            research_task=task,
+            research_output=rendered,
+            title=f"Evaluate & assign: growth proposals ({len(proposals.proposals)}) — {task.title}",
+            description=(
+                "The Growth Agent reviewed this business's actual performance and proposes the "
+                "improvements below. Check each against the finance_report in your context. "
+                "Assign only the worthwhile ones (product v2 / bundle builds, marketing, or follow-up "
+                "research) using a task_assignments block, or reject them all.\n\n"
+                f"{rendered[:UPSTREAM_CONTEXT_CHARS]}"
+            ),
+            attempted="growth_proposal_evaluation",
+        )
+        return ([pm_task.id] if pm_task else []), None
+
     if agent_role == "portfolio_manager" and run.status in ("completed", "awaiting_approval"):
         decision = extract_assignment_decision(
             run.output_summary, max_assignments=settings.max_assignments_per_decision
@@ -604,9 +815,26 @@ def run_orchestrator_tick(
     cancelled = cancel_blocked_dependants(session, owner=owner, business_id=business_id)
 
     is_pg = session.get_bind().dialect.name == "postgresql"
-    task = _claim_next_runnable(session, owner=owner, business_id=business_id, is_pg=is_pg)
+    task, blocked = _claim_next_runnable(
+        session, settings, owner=owner, business_id=business_id, is_pg=is_pg
+    )
     if task is None:
         session.rollback()
+        if blocked is not None:
+            return TickResult(
+                status="spend_cap_reached",
+                message=(
+                    "Runnable tasks are waiting because their business's monthly AI budget "
+                    f"is used up ({', '.join(blocked.blocked_business_names)}). "
+                    f"'{blocked.business_name}' has ${blocked.monthly_remaining_usd} of "
+                    f"${blocked.monthly_budget_usd} left this month but its next task "
+                    f"needs up to ${blocked.cost_limit_usd}."
+                ),
+                business_id=blocked.business_id,
+                task_id=blocked.task_id,
+                agent_role=blocked.agent_role,
+                cancelled_task_ids=cancelled,
+            )
         return TickResult(
             status="idle", message="No runnable tasks.", cancelled_task_ids=cancelled
         )
@@ -636,13 +864,9 @@ def run_orchestrator_tick(
             cancelled_task_ids=cancelled,
         )
 
-    cost_limit = (
-        task.cost_limit_usd
-        if task.cost_limit_usd is not None
-        else settings.default_task_cost_limit_usd
-    )
+    cost_limit = task_cost_limit(task, settings)
     spend = get_spend_status(session, settings, owner=owner)
-    if not spend.can_afford(Decimal(cost_limit)):
+    if not spend.can_afford(cost_limit):
         session.rollback()
         return TickResult(
             status="spend_cap_reached",

@@ -22,6 +22,8 @@ ROLE_TO_CATEGORY = {
     "portfolio_manager": "portfolio_decision",
     "product": "product_decision",
     "marketing": "marketing_asset",
+    "finance": "finance_report",
+    "growth": "growth_proposal",
 }
 
 

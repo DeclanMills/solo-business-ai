@@ -35,11 +35,33 @@ _OPTIONAL_FIELDS = (
     "openai_model_research",
     "openai_model_product",
     "openai_model_marketing",
+    "openai_model_growth",
     "openai_model_image",
     "langfuse_public_key",
     "langfuse_secret_key",
     "langfuse_host",
 )
+
+
+def parse_fx_rates(value: str) -> dict[str, Decimal]:
+    """Parse ``"GBP:1.27,EUR:1.08"`` into exact Decimal rates (1 unit -> USD)."""
+    rates: dict[str, Decimal] = {"USD": Decimal("1")}
+    for part in (value or "").split(","):
+        part = part.strip()
+        if not part:
+            continue
+        code, sep, raw = part.partition(":")
+        code = code.strip().upper()
+        if not sep or len(code) != 3 or not code.isalpha():
+            raise ValueError(f"FINANCE_FX_RATES_TO_USD entry '{part}' must look like 'GBP:1.27'")
+        try:
+            rate = Decimal(raw.strip())
+        except Exception as exc:  # noqa: BLE001
+            raise ValueError(f"FINANCE_FX_RATES_TO_USD rate for {code} is not a number") from exc
+        if not rate.is_finite() or rate <= 0 or rate > 100000:
+            raise ValueError(f"FINANCE_FX_RATES_TO_USD rate for {code} must be positive")
+        rates[code] = rate
+    return rates
 
 
 class Settings(BaseSettings):
@@ -84,6 +106,7 @@ class Settings(BaseSettings):
     openai_model_research: str | None = None
     openai_model_product: str | None = None
     openai_model_marketing: str | None = None
+    openai_model_growth: str | None = None
     openai_web_search_enabled: bool = True
     openai_web_search_cost_per_call_usd: Decimal = Field(
         Decimal("0.025000"), ge=0, le=5
@@ -130,6 +153,17 @@ class Settings(BaseSettings):
     # assignment plan waits in the Approval Inbox first. External publishing
     # and spending ALWAYS require approval regardless of this flag.
     standing_auto_handover_enabled: bool = False
+
+    # --- Finance Agent (Milestone 9, deterministic, no LLM) ---------------
+    # Owner-supplied fixed conversion rates to USD, used ONLY to compare
+    # estimated AI spend (USD) with actual revenue in other currencies, e.g.
+    # "GBP:1.27,EUR:1.08". Empty means the ratio is reported as unavailable
+    # for non-USD revenue. No live FX service is ever called.
+    finance_fx_rates_to_usd: str = ""
+    # Budget alert thresholds as a percentage of a business's monthly AI budget.
+    finance_budget_warning_pct: Decimal = Field(Decimal("80"), gt=0, le=100)
+    # Warn when estimated AI spend exceeds this share of actual revenue.
+    finance_ai_spend_ratio_warning_pct: Decimal = Field(Decimal("25"), gt=0, le=1000)
 
     # --- Capability locks --------------------------------------------------
     # Both default to False. Agent execution can be opted-in from Milestone 4
@@ -203,6 +237,16 @@ class Settings(BaseSettings):
                 "DAILY_AI_COST_LIMIT_USD cannot exceed MONTHLY_AI_COST_LIMIT_USD"
             )
         return self
+
+    @field_validator("finance_fx_rates_to_usd")
+    @classmethod
+    def _check_fx_rates(cls, value: str) -> str:
+        parse_fx_rates(value)  # raises ValueError on malformed input
+        return value.strip()
+
+    @property
+    def fx_rates_to_usd(self) -> dict[str, Decimal]:
+        return parse_fx_rates(self.finance_fx_rates_to_usd)
 
     @property
     def is_sqlite(self) -> bool:

@@ -25,9 +25,11 @@ from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
 from app.agents.image_client import ImageClient, build_image_client
+from app.agents.finance_client import FINANCE_MODEL, DeterministicFinanceClient
 from app.agents.memory import record_memory, recent_memory_for_context
 from app.agents.models import (
     AgentModelClient,
+    DETERMINISTIC_ROLES,
     AgentRole,
     TurnRequest,
     resolve_model_for_role,
@@ -47,8 +49,14 @@ from app.db.models import (
     Task,
 )
 from app.db.scope import business_scope, owner_portfolio_scope
+from app.deliverables.common import DeliverableSpecError
+from app.deliverables.registry import UnknownGeneratorError
 from app.deliverables.service import generate_and_store_deliverables
 from app.services import emergency_stop
+from app.services.finance_agent import (
+    build_business_finance_report,
+    compact_report_for_context,
+)
 from app.services.emergency_stop import EmergencyStopActiveError
 
 AI_COST_QUANTUM = Decimal("0.000001")
@@ -56,6 +64,9 @@ AI_COST_QUANTUM = Decimal("0.000001")
 
 class TaskNotClaimableError(ValueError):
     pass
+
+
+CONTEXT_DELIVERABLES = 10
 
 
 def _q_cost(value: Decimal) -> Decimal:
@@ -70,7 +81,9 @@ def _fresh_business_status(session: Session, business_id: UUID) -> str | None:
     ).scalar_one_or_none()
 
 
-def _build_business_context(scoped, session: Session, business_id: UUID) -> dict:
+def _build_business_context(
+    scoped, session: Session, business_id: UUID, settings: Settings | None = None
+) -> dict:
     """Build a strictly real database snapshot for the agent prompt."""
     biz = session.get(Business, business_id)
     if biz is None:
@@ -119,6 +132,26 @@ def _build_business_context(scoped, session: Session, business_id: UUID) -> dict
         "actual_net_by_currency": {k: f"{v:.2f}" for k, v in sorted(net_by_currency.items())},
         "estimated_ai_usage_cost_usd": f"{Decimal(str(ai_total)):.6f}",
         "recent_memory": recent_memory_for_context(scoped, session),
+        "deliverables": [
+            {
+                "title": d.title,
+                "generator_key": d.generator_key,
+                "variant": d.variant,
+                "version": d.version,
+                "validation_status": d.validation_status,
+                "approval_status": d.approval_status,
+            }
+            for d in session.execute(
+                scoped.select(Deliverable).order_by(Deliverable.created_at.desc()).limit(CONTEXT_DELIVERABLES)
+            ).scalars()
+        ],
+        **(
+            {"finance_report": compact_report_for_context(
+                build_business_finance_report(session, settings, business_id=business_id)
+            )}
+            if settings is not None
+            else {}
+        ),
     }
 
 
@@ -187,7 +220,12 @@ def execute_task(
 ) -> AgentRun:
     """Execute one task with turn-by-turn emergency-stop, pause, cost, turn, timeout, and retry guards."""
     emergency_stop.assert_can_claim_task(session, settings)
-    model_name = model_override or resolve_model_for_role(settings, agent_role)
+    if agent_role in DETERMINISTIC_ROLES:
+        # The Finance Agent never calls an LLM, whatever client was passed in.
+        model_client = DeterministicFinanceClient()
+        model_name = FINANCE_MODEL
+    else:
+        model_name = model_override or resolve_model_for_role(settings, agent_role)
     active_tracer = tracer or create_default_tracer(settings)
 
     started_mono = clock()
@@ -217,7 +255,7 @@ def execute_task(
         )
         max_turns = task.max_turns or settings.default_task_max_turns
         timeout_seconds = task.timeout_seconds or settings.default_task_timeout_seconds
-        business_context = _build_business_context(scoped, session, business_id)
+        business_context = _build_business_context(scoped, session, business_id, settings)
 
         run = AgentRun(
             business_id=business_id,
@@ -388,19 +426,20 @@ def execute_task(
                 run_row.total_estimated_cost_usd + turn_cost
             )
             run_row.output_summary = turn_result.output_text
-            scoped.add(
-                AIUsageCost(
-                    business_id=business_id,
-                    task_id=task_id,
-                    provider=turn_result.provider,
-                    model=turn_result.model,
-                    input_tokens=turn_result.input_tokens,
-                    output_tokens=turn_result.output_tokens,
-                    estimated_cost_usd=turn_cost,
-                    trace_id=trace_id,
-                    recorded_at=turn_now,
+            if agent_role not in DETERMINISTIC_ROLES:
+                scoped.add(
+                    AIUsageCost(
+                        business_id=business_id,
+                        task_id=task_id,
+                        provider=turn_result.provider,
+                        model=turn_result.model,
+                        input_tokens=turn_result.input_tokens,
+                        output_tokens=turn_result.output_tokens,
+                        estimated_cost_usd=turn_cost,
+                        trace_id=trace_id,
+                        recorded_at=turn_now,
+                    )
                 )
-            )
             accumulated_cost = run_row.total_estimated_cost_usd
             session.commit()
 
@@ -451,17 +490,30 @@ def execute_task(
                 )
                 if ai_png is not None:
                     gen_ctx["ai_image_png"] = ai_png
-            created_deliverables = generate_and_store_deliverables(
-                session,
-                settings,
-                business_id=business_id,
-                generator_key=dreq.generator_key,
-                context=gen_ctx,
-                originating_task_id=task_id,
-                approval_status="pending_approval",
-                actor_type="agent",
-                actor_id=f"agent:{agent_role}",
-            )
+            try:
+                created_deliverables = generate_and_store_deliverables(
+                    session,
+                    settings,
+                    business_id=business_id,
+                    generator_key=dreq.generator_key,
+                    context=gen_ctx,
+                    originating_task_id=task_id,
+                    approval_status="pending_approval",
+                    actor_type="agent",
+                    actor_id=f"agent:{agent_role}",
+                )
+            except (UnknownGeneratorError, DeliverableSpecError) as exc:
+                session.rollback()
+                return _handle_transient_error(
+                    session,
+                    business_id=business_id,
+                    run_id=run.id,
+                    task_id=task_id,
+                    agent_role=agent_role,
+                    error_message=f"Deliverable request rejected: {exc}"[:1000],
+                    tracer=active_tracer,
+                    trace_id=trace_id,
+                )
 
         # External action / deliverable governance: NEVER publish directly; create pending approval
         effective_proposal = turn_result.proposed_approval

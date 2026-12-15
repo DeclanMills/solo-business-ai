@@ -19,6 +19,7 @@ from app.auth.permissions import (
 from app.config import Settings
 from app.db.models import Deliverable
 from app.db.scope import business_scope
+from app.deliverables.common import DeliverableSpecError
 from app.deliverables.registry import UnknownGeneratorError, get_default_registry
 from app.deliverables.service import (
     generate_and_store_deliverables,
@@ -115,6 +116,10 @@ def manual_generate_deliverables(
     except UnknownGeneratorError as exc:
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)
+        ) from exc
+    except DeliverableSpecError as exc:
+        raise HTTPException(
+            status_code=422, detail=str(exc)
         ) from exc
     return [DeliverableResponse.model_validate(r) for r in rows]
 

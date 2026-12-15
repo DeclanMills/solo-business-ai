@@ -5,14 +5,16 @@ from decimal import Decimal
 from typing import Annotated, Literal
 from uuid import UUID
 
-from fastapi import APIRouter, Depends, HTTPException, Query, status
+from fastapi import APIRouter, Depends, HTTPException, Query, Response, status
 from pydantic import BaseModel, ConfigDict, Field, StringConstraints
 from sqlalchemy.orm import Session
 
-from app.api.deps import get_db
+from app.api.deps import get_app_settings, get_db
 from app.auth.owner import Owner, require_owner
 from app.auth.permissions import BusinessContext, require_business_access, require_not_archived
+from app.config import Settings
 from app.services import finance as finance_service
+from app.services import finance_agent
 from app.services.finance import FinanceReferenceNotFoundError
 
 router = APIRouter(tags=["finance"])
@@ -243,3 +245,61 @@ def get_portfolio_ai_usage_rollup(
 ) -> AIUsageRollupResponse:
     rollup = finance_service.get_portfolio_ai_usage_rollup(db, owner=owner)
     return _rollup_response(rollup)
+
+
+# --- Deterministic Finance Agent reports (Milestone 9) ----------------------
+
+MonthParam = Query(default=None, pattern=r"^\d{4}-(0[1-9]|1[0-2])$", description="YYYY-MM (UTC); default current month")
+
+
+@router.get("/businesses/{business_id}/finance/report")
+def get_business_finance_report(
+    month: str | None = MonthParam,
+    ctx: BusinessContext = Depends(require_business_access),
+    db: Session = Depends(get_db),
+    settings: Settings = Depends(get_app_settings),
+) -> dict:
+    """Exact Decimal P&L per currency, margins, estimated AI spend and budget alerts.
+
+    Actual ledger figures and estimated AI usage are reported in separate sections.
+    """
+    try:
+        return finance_agent.build_business_finance_report(
+            db, settings, business_id=ctx.business_id, month=month
+        )
+    except LookupError as exc:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from None
+
+
+@router.get("/businesses/{business_id}/finance/export.csv")
+def export_business_accounting_csv(
+    month: str | None = MonthParam,
+    ctx: BusinessContext = Depends(require_business_access),
+    db: Session = Depends(get_db),
+) -> Response:
+    """Accounting CSV of ACTUAL ledger entries only (estimated AI costs are excluded)."""
+    try:
+        filename, text = finance_agent.export_accounting_csv(
+            db, business_id=ctx.business_id, month=month
+        )
+    except LookupError as exc:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from None
+    return Response(
+        content=text.encode("utf-8"),
+        media_type="text/csv; charset=utf-8",
+        headers={
+            "Content-Disposition": f'attachment; filename="{filename}"',
+            "Cache-Control": "no-store",
+        },
+    )
+
+
+@router.get("/portfolio/finance/report")
+def get_portfolio_finance_report(
+    month: str | None = MonthParam,
+    owner: Owner = Depends(require_owner),
+    db: Session = Depends(get_db),
+    settings: Settings = Depends(get_app_settings),
+) -> dict:
+    """Portfolio-wide deterministic finance report including daily/monthly AI cap alerts."""
+    return finance_agent.build_portfolio_finance_report(db, settings, owner=owner, month=month)

@@ -65,9 +65,15 @@ def get_default_registry() -> DeliverableGeneratorRegistry:
         ExcelJobManagerGenerator,
     )
 
+    from app.deliverables.generators.html_landing_page import HtmlLandingPageGenerator
     from app.deliverables.generators.marketing_assets import MarketingAssetsGenerator
+    from app.deliverables.generators.pdf_document import PdfDocumentGenerator
+    from app.deliverables.generators.spreadsheet_builder import SpreadsheetBuilderGenerator
 
     registry = DeliverableGeneratorRegistry()
     registry.register(ExcelJobManagerGenerator())
     registry.register(MarketingAssetsGenerator())
+    registry.register(PdfDocumentGenerator())
+    registry.register(HtmlLandingPageGenerator())
+    registry.register(SpreadsheetBuilderGenerator())
     return registry

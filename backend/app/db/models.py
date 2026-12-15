@@ -43,13 +43,15 @@ APPROVAL_STATUSES = ("pending", "approved", "rejected", "expired")
 APPROVAL_EXECUTION_STATUSES = ("not_executed", "executed", "blocked", "failed")
 FINANCIAL_ENTRY_TYPES = ("revenue", "expense")
 FINANCIAL_ENTRY_SOURCES = ("manual", "import")
-AGENT_ROLES = ("portfolio_manager", "research", "product", "marketing")
+AGENT_ROLES = ("portfolio_manager", "research", "product", "marketing", "finance", "growth")
 MEMORY_CATEGORIES = (
     "research_finding",
     "portfolio_decision",
     "product_decision",
     "marketing_asset",
     "owner_note",
+    "finance_report",
+    "growth_proposal",
 )
 AGENT_RUN_STATUSES = (
     "running",
@@ -310,7 +312,8 @@ class AgentRun(Base):
             ondelete="RESTRICT",
         ),
         sa.CheckConstraint(
-            "agent_role IN ('portfolio_manager', 'research', 'product', 'marketing')",
+            "agent_role IN ('portfolio_manager', 'research', 'product', 'marketing', "
+            "'finance', 'growth')",
             name="ck_agent_runs_role",
         ),
         sa.CheckConstraint(
@@ -429,7 +432,8 @@ class BusinessMemory(Base):
         ),
         sa.CheckConstraint(
             "category IN ('research_finding', 'portfolio_decision', "
-            "'product_decision', 'marketing_asset', 'owner_note')",
+            "'product_decision', 'marketing_asset', 'owner_note', "
+            "'finance_report', 'growth_proposal')",
             name="ck_business_memory_category",
         ),
     )

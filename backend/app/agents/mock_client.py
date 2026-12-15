@@ -12,10 +12,28 @@ from app.agents.models import DeliverableRequest, ProposedApproval, TurnRequest,
 _APPROVAL_TRIGGER_KEYWORDS = ("publish", "launch", "spend", "send email", "deploy")
 _EXCEL_DELIVERABLE_KEYWORDS = ("excel", "workbook", "spreadsheet", "job manager")
 _ASSIGNMENT_KEYWORDS = ("assign", "evaluate research", "dispatch")
+_PDF_KEYWORDS = ("pdf", "guide", "ebook", "e-book", "manual", "checklist")
+_LANDING_KEYWORDS = ("landing page", "sales page", "waitlist")
+_SHEET_KEYWORDS = ("tracker", "planner", "calendar", "calculator")
 
 
 def _mock_assignment_block(task_title: str) -> str:
     base = task_title.replace("Evaluate & assign:", "").strip() or "Opportunity"
+    if base.lower().startswith("growth proposals"):
+        payload = {
+            "decision": "proceed",
+            "rationale": "[OFFLINE MOCK] Deterministic plan: validate demand before building a v2.",
+            "assignments": [
+                {
+                    "role": "research",
+                    "title": f"Validate demand: {base}"[:200],
+                    "description": "Research whether buyers want the proposed v2 / bundle and at what price.",
+                    "priority": 55,
+                    "depends_on": None,
+                }
+            ],
+        }
+        return "```task_assignments\n" + json.dumps(payload, indent=2) + "\n```"
     payload = {
         "decision": "proceed",
         "rationale": "[OFFLINE MOCK] Deterministic plan: build the product, then market it.",
@@ -37,6 +55,132 @@ def _mock_assignment_block(task_title: str) -> str:
         ],
     }
     return "```task_assignments\n" + json.dumps(payload, indent=2) + "\n```"
+
+
+def _mock_growth_output(biz_name: str, request: TurnRequest) -> str:
+    finance = request.business_context.get("finance_report") or {}
+    deliverables = request.business_context.get("deliverables") or []
+    has_revenue = any(
+        row.get("revenue") not in (None, "0.00") for row in finance.get("actual_all_time") or []
+    )
+    approved = [d["title"] for d in deliverables if d.get("approval_status") == "approved"]
+    proposals = []
+    if not has_revenue:
+        proposals.append(
+            {
+                "type": "research_request",
+                "title": "Validate demand before building more",
+                "rationale": "No actual revenue is recorded yet, so a v2 would be guesswork.",
+                "evidence": "finance_report shows no revenue entries.",
+                "priority": 60,
+            }
+        )
+    else:
+        proposals.append(
+            {
+                "type": "product_v2",
+                "title": "Improve the best-selling product",
+                "rationale": "Focus on the product that already earns revenue.",
+                "evidence": f"Actual all-time figures: {finance.get('actual_all_time')}",
+                "priority": 65,
+            }
+        )
+    if len(approved) >= 2:
+        proposals.append(
+            {
+                "type": "bundle",
+                "title": "Bundle approved deliverables",
+                "rationale": "Several approved files could be sold together at a higher price.",
+                "evidence": "Approved deliverables: " + ", ".join(approved[:5]),
+                "priority": 50,
+            }
+        )
+    payload = {
+        "summary": (
+            "[OFFLINE MOCK] Revenue recorded; focus on what sells."
+            if has_revenue
+            else "[OFFLINE MOCK] No actual revenue recorded yet."
+        ),
+        "proposals": proposals,
+    }
+    return (
+        "[OFFLINE MOCK — no live LLM call performed]\n"
+        f"Growth review for {biz_name}: '{request.task_title}'.\n"
+        "- Based only on the real finance report, deliverables and memory in the context.\n\n"
+        "```growth_proposals\n" + json.dumps(payload, indent=2) + "\n```"
+    )
+
+
+def _mock_product_deliverable(
+    text: str, task_title: str, biz_name: str, currency: str
+) -> DeliverableRequest | None:
+    title = (task_title.replace("Build product:", "").strip() or biz_name)[:120]
+    if any(kw in text for kw in _LANDING_KEYWORDS):
+        return DeliverableRequest(
+            generator_key="html_landing_page",
+            title=title,
+            context={
+                "title": title,
+                "headline": title,
+                "subheadline": f"[OFFLINE MOCK DRAFT] from {biz_name}",
+                "description": "[OFFLINE MOCK] Placeholder page copy. Switch AGENT_PROVIDER=openai for real copy.",
+                "benefits": ["Clear benefit statement", "What is included", "Who it is for"],
+                "features": [{"title": "Feature", "description": "[OFFLINE MOCK] Feature description."}],
+                "faq": [{"question": "What do I get?", "answer": "[OFFLINE MOCK] Answer."}],
+                "cta_text": "Get started",
+                "cta_url": "#",
+                "currency": currency,
+            },
+        )
+    if any(kw in text for kw in _PDF_KEYWORDS):
+        return DeliverableRequest(
+            generator_key="pdf_document",
+            title=title,
+            context={
+                "title": title,
+                "subtitle": "[OFFLINE MOCK DRAFT]",
+                "author": biz_name,
+                "document_type": "guide",
+                "sections": [
+                    {
+                        "heading": "Getting started",
+                        "paragraphs": ["[OFFLINE MOCK] Placeholder guide content."],
+                        "bullets": ["Step one", "Step two", "Step three"],
+                    },
+                    {
+                        "heading": "Next steps",
+                        "paragraphs": ["[OFFLINE MOCK] Replace with real content before selling."],
+                    },
+                ],
+            },
+        )
+    if any(kw in text for kw in _SHEET_KEYWORDS):
+        return DeliverableRequest(
+            generator_key="spreadsheet_builder",
+            title=title,
+            context={
+                "title": title,
+                "description": "[OFFLINE MOCK] Generic tracker template.",
+                "currency": currency,
+                "sheets": [
+                    {
+                        "name": "Tracker",
+                        "columns": [
+                            {"header": "Item", "type": "text"},
+                            {"header": "Date", "type": "date"},
+                            {"header": "Status", "type": "choice", "options": ["To do", "Doing", "Done"]},
+                            {"header": "Quantity", "type": "number"},
+                            {"header": "Unit price", "type": "currency"},
+                            {"header": "Total", "type": "formula", "formula": "=D{row}*E{row}"},
+                        ],
+                        "rows": [["Example item", "2026-01-15", "To do", 2, 9.5]],
+                        "blank_rows": 50,
+                        "totals": True,
+                    }
+                ],
+            },
+        )
+    return None
 
 
 class OfflineMockModelClient:
@@ -67,6 +211,8 @@ class OfflineMockModelClient:
                 "- Storefront listing, SEO keyword set, promo copy and a locally rendered preview image "
                 "are generated for owner review. Nothing is published automatically."
             )
+        elif request.agent_role == "growth":
+            output = _mock_growth_output(biz_name, request)
         elif request.agent_role == "product":
             output = (
                 f"[OFFLINE MOCK — no live LLM call performed]\n"
@@ -109,6 +255,9 @@ class OfflineMockModelClient:
                 title="Small Business Job Manager",
                 context={"currency": currency, "recommended_price": "24.00"},
             )
+
+        if request.agent_role == "product" and deliverable_req is None:
+            deliverable_req = _mock_product_deliverable(text_to_check, request.task_title, biz_name, currency)
 
         if request.agent_role == "marketing":
             product_title = request.task_title.replace("Market product:", "").strip() or biz_name

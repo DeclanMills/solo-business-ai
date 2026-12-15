@@ -185,6 +185,26 @@ class DashboardApiClient:
     def get_finance_summary(self, business_id: str) -> dict[str, Any]:
         return self._request("GET", f"/api/v1/businesses/{business_id}/finance/summary")
 
+    def get_finance_report(self, business_id: str, *, month: str | None = None) -> dict[str, Any]:
+        return self._request(
+            "GET", f"/api/v1/businesses/{business_id}/finance/report", params={"month": month}
+        )
+
+    def get_portfolio_finance_report(self, *, month: str | None = None) -> dict[str, Any]:
+        return self._request("GET", "/api/v1/portfolio/finance/report", params={"month": month})
+
+    def download_accounting_csv(self, business_id: str, *, month: str | None = None) -> bytes:
+        url = f"{self.base_url.rstrip('/')}/api/v1/businesses/{business_id}/finance/export.csv"
+        params = {"month": month} if month else None
+        try:
+            with httpx.Client(timeout=self.timeout, transport=self.transport) as client:
+                response = client.get(url, headers=self._headers(), params=params)
+        except httpx.HTTPError as exc:
+            raise ApiClientError(0, f"Download failed: {exc}") from exc
+        if response.status_code >= 400:
+            raise ApiClientError(response.status_code, response.text or "Download failed")
+        return response.content
+
     def get_business_ai_usage_rollup(self, business_id: str) -> dict[str, Any]:
         return self._request("GET", f"/api/v1/businesses/{business_id}/ai-usage/rollup")
 

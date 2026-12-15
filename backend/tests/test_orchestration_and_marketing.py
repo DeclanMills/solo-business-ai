@@ -422,6 +422,145 @@ def test_spend_cap_ignores_costs_outside_window(migrated_db, tmp_path, owner_hea
     app.state.engine.dispose()
 
 
+def _business_with_budget(tc: TestClient, headers, slug: str, budget: str | None) -> dict:
+    body = {"name": f"Biz {slug}", "slug": slug, "status": "active", "currency": "GBP"}
+    if budget is not None:
+        body["monthly_budget_usd"] = budget
+    resp = tc.post("/api/v1/businesses", headers=headers, json=body)
+    assert resp.status_code == 201, resp.text
+    return resp.json()
+
+
+def test_business_monthly_budget_blocks_only_that_business(migrated_db, tmp_path, owner_headers):
+    settings = _settings(
+        migrated_db,
+        tmp_path / "d",
+        daily_ai_cost_limit_usd=Decimal("100.00"),
+        monthly_ai_cost_limit_usd=Decimal("1000.00"),
+    )
+    app = create_app(settings)
+    with TestClient(app) as tc:
+        _clear_stop(tc, owner_headers)
+        capped = _business_with_budget(tc, owner_headers, "budget-capped", "1.00")
+        free = _business_with_budget(tc, owner_headers, "budget-free", None)
+        capped_task = _task(tc, owner_headers, capped["id"], cost_limit_usd="0.50", priority=90)
+        free_task = _task(tc, owner_headers, free["id"], cost_limit_usd="0.50", priority=10)
+        _seed_ai_cost(app, capped["id"], capped_task["id"], "0.700000", datetime.now(timezone.utc))
+
+        # Higher-priority task of the over-budget business is skipped; the other runs.
+        result = _tick(tc, owner_headers)
+        assert result["status"] == "ran"
+        assert result["task_id"] == free_task["id"]
+        capped_tasks = {t["id"]: t for t in _tasks(tc, owner_headers, capped["id"])}
+        assert capped_tasks[capped_task["id"]]["status"] == "queued"
+
+        # Scoped to the capped business, the tick reports the business budget.
+        result = _tick(tc, owner_headers, business_id=capped["id"])
+        assert result["status"] == "spend_cap_reached"
+        assert result["task_id"] == capped_task["id"]
+        assert "Biz budget-capped" in result["message"]
+
+        status = tc.get("/api/v1/orchestrator/status", headers=owner_headers).json()
+        budgets = {b["business_id"]: b for b in status["business_budgets"]}
+        assert Decimal(budgets[capped["id"]]["monthly_budget_usd"]) == Decimal("1.00")
+        assert Decimal(budgets[capped["id"]]["spent_month_usd"]) == Decimal("0.7")
+        assert Decimal(budgets[capped["id"]]["monthly_remaining_usd"]) == Decimal("0.3")
+        assert budgets[capped["id"]]["budget_reached"] is False
+        assert budgets[free["id"]]["monthly_budget_usd"] is None
+        assert budgets[free["id"]]["monthly_remaining_usd"] is None
+        assert budgets[free["id"]]["budget_reached"] is False
+    app.state.engine.dispose()
+
+
+def test_business_budget_reported_when_all_runnable_work_is_over_budget(
+    migrated_db, tmp_path, owner_headers
+):
+    settings = _settings(migrated_db, tmp_path / "d")
+    app = create_app(settings)
+    with TestClient(app) as tc:
+        _clear_stop(tc, owner_headers)
+        biz = _business_with_budget(tc, owner_headers, "budget-spent", "1.00")
+        task = _task(tc, owner_headers, biz["id"], cost_limit_usd="0.50")
+        _seed_ai_cost(app, biz["id"], task["id"], "1.000000", datetime.now(timezone.utc))
+
+        result = _tick(tc, owner_headers)
+        assert result["status"] == "spend_cap_reached"
+        assert result["business_id"] == biz["id"]
+        assert _tasks(tc, owner_headers, biz["id"])[0]["status"] == "queued"
+        status = tc.get("/api/v1/orchestrator/status", headers=owner_headers).json()
+        (budget,) = [b for b in status["business_budgets"] if b["business_id"] == biz["id"]]
+        assert budget["budget_reached"] is True
+        assert Decimal(budget["monthly_remaining_usd"]) == Decimal("0")
+
+        # Raising the business budget lets the task run.
+        resp = tc.patch(
+            f"/api/v1/businesses/{biz['id']}",
+            headers=owner_headers,
+            json={"monthly_budget_usd": "5.00"},
+        )
+        assert resp.status_code == 200, resp.text
+        assert _tick(tc, owner_headers)["status"] == "ran"
+    app.state.engine.dispose()
+
+
+def test_long_over_budget_queue_does_not_starve_other_businesses(
+    migrated_db, tmp_path, owner_headers, monkeypatch
+):
+    from app.agents import orchestrator
+
+    monkeypatch.setattr(orchestrator, "CLAIM_CANDIDATE_BATCH", 2)
+    settings = _settings(migrated_db, tmp_path / "d")
+    app = create_app(settings)
+    with TestClient(app) as tc:
+        _clear_stop(tc, owner_headers)
+        capped = _business_with_budget(tc, owner_headers, "budget-long", "1.00")
+        free = _business_with_budget(tc, owner_headers, "budget-other", None)
+        capped_tasks = [
+            _task(tc, owner_headers, capped["id"], cost_limit_usd="0.50", priority=90)
+            for _ in range(5)
+        ]
+        free_task = _task(tc, owner_headers, free["id"], cost_limit_usd="0.50", priority=1)
+        _seed_ai_cost(app, capped["id"], capped_tasks[0]["id"], "1.000000", datetime.now(timezone.utc))
+
+        result = _tick(tc, owner_headers)
+        assert result["status"] == "ran"
+        assert result["task_id"] == free_task["id"]
+        # Remove the free business's work: everything left is over budget.
+        tc.post(f"/api/v1/businesses/{free['id']}/pause", headers=owner_headers,
+                json={"reason": "Pause other business for budget test"})
+        result = _tick(tc, owner_headers)
+        assert result["status"] == "spend_cap_reached"
+        assert result["business_id"] == capped["id"]
+    app.state.engine.dispose()
+
+
+def test_business_budget_ignores_previous_months_and_financial_entries(
+    migrated_db, tmp_path, owner_headers
+):
+    settings = _settings(migrated_db, tmp_path / "d")
+    app = create_app(settings)
+    with TestClient(app) as tc:
+        _clear_stop(tc, owner_headers)
+        biz = _business_with_budget(tc, owner_headers, "budget-window", "1.00")
+        task = _task(tc, owner_headers, biz["id"], cost_limit_usd="0.50")
+        _seed_ai_cost(app, biz["id"], task["id"], "9.000000", datetime(2020, 1, 1, tzinfo=timezone.utc))
+        # A large ACTUAL expense must not count against the estimated AI budget.
+        resp = tc.post(
+            f"/api/v1/businesses/{biz['id']}/finance/entries",
+            headers=owner_headers,
+            json={
+                "entry_type": "expense",
+                "category": "software",
+                "amount": "500.00",
+                "currency": "GBP",
+                "occurred_at": datetime.now(timezone.utc).isoformat(),
+            },
+        )
+        assert resp.status_code == 201, resp.text
+        assert _tick(tc, owner_headers)["status"] == "ran"
+    app.state.engine.dispose()
+
+
 def test_config_rejects_daily_cap_above_monthly(tmp_path):
     with pytest.raises(ValueError):
         _settings(

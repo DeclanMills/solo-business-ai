@@ -8,6 +8,7 @@ token. Never accesses the database directly and never invents fake metrics.
 """
 
 from datetime import datetime, timezone
+import json
 import os
 
 import streamlit as st
@@ -238,6 +239,27 @@ def _page_businesses(client: DashboardApiClient) -> None:
     if biz.get("description"):
         st.write(biz["description"])
 
+    with st.form("monthly_budget_form"):
+        st.caption(
+            "Monthly AI budget: caps this business's estimated AI usage per calendar month. "
+            "When the remaining budget cannot cover the next task, its tasks wait while other "
+            "businesses keep running. Leave empty for no per-business limit."
+        )
+        current = biz["monthly_budget_usd"]
+        new_budget = st.text_input(
+            "Monthly AI budget USD (e.g. 25.00)",
+            value="" if current is None else str(current),
+            key=f"budget_{biz['id']}",
+        )
+        if st.form_submit_button("Save monthly AI budget"):
+            value = new_budget.strip() or None
+            try:
+                client.update_business(biz["id"], {"monthly_budget_usd": value})
+                st.success("Monthly AI budget saved." if value else "Monthly AI budget removed.")
+                st.rerun()
+            except ApiClientError as exc:
+                st.error(exc.detail)
+
     c_pause, c_archive = st.columns(2)
     with c_pause:
         with st.form("pause_resume_form"):
@@ -270,7 +292,7 @@ def _page_businesses(client: DashboardApiClient) -> None:
                     st.error(exc.detail)
 
 
-def _select_business(client: DashboardApiClient) -> dict | None:
+def _select_business(client: DashboardApiClient, *, key: str | None = None) -> dict | None:
     try:
         businesses = client.list_businesses()
     except ApiClientError as exc:
@@ -280,7 +302,7 @@ def _select_business(client: DashboardApiClient) -> dict | None:
         st.info("Create a business first under **Businesses**.")
         return None
     labels = {f"{b['name']} ({b['slug']}) [{b['status']}]": b for b in businesses}
-    choice = st.selectbox("Business", list(labels.keys()))
+    choice = st.selectbox("Business", list(labels.keys()), key=key)
     return labels[choice]
 
 
@@ -404,7 +426,14 @@ def _page_products_and_tasks(client: DashboardApiClient) -> None:
         if not tasks:
             st.info("No tasks queued for this business yet.")
         else:
-            valid_roles = ["research", "product", "portfolio_manager", "marketing"]
+            valid_roles = [
+                "research",
+                "product",
+                "portfolio_manager",
+                "marketing",
+                "growth",
+                "finance",
+            ]
             for t in tasks:
                 with st.container(border=True):
                     c1, c2, c3, c4 = st.columns([4, 1.5, 1.4, 1])
@@ -510,6 +539,93 @@ def _page_approvals(client: DashboardApiClient) -> None:
                         st.warning(f"Execution blocked: {exc.detail}")
 
 
+_SEVERITY_ICON = {"critical": "error", "warning": "warning", "info": "info"}
+
+
+def _render_finance_report(client: DashboardApiClient) -> None:
+    st.caption(
+        "Computed exactly from your ledger by the Finance Agent (no AI model). Actual money and "
+        "estimated AI usage are shown separately."
+    )
+    biz = _select_business(client, key="finance_report_biz")
+    if biz is None:
+        return
+    month = st.text_input("Month (YYYY-MM, blank = current month)", key="finance_report_month").strip()
+    try:
+        report = client.get_finance_report(biz["id"], month=month or None)
+    except ApiClientError as exc:
+        st.error(exc.detail)
+        return
+
+    for alert in report["alerts"]:
+        getattr(st, _SEVERITY_ICON.get(alert["severity"], "info"))(alert["message"])
+    if not report["alerts"]:
+        st.success("No finance alerts for this period.")
+
+    st.subheader(f"Actual profit & loss — {report['period']['month']}")
+    period = report["actual"]["period_by_currency"]
+    if not period:
+        st.info("No actual revenue or expenses recorded for this period.")
+    else:
+        st.dataframe(
+            [
+                {
+                    "Currency": r["currency"],
+                    "Revenue": r["revenue"],
+                    "Expenses": r["expenses"],
+                    "Net": r["net"],
+                    "Net margin %": r["net_margin_pct"] if r["net_margin_pct"] is not None else "n/a",
+                    "Expenses by category": ", ".join(
+                        f"{k}: {v}" for k, v in r["expenses_by_category"].items()
+                    ),
+                }
+                for r in period
+            ],
+            use_container_width=True,
+            hide_index=True,
+        )
+
+    ai = report["estimated_ai_usage"]
+    c1, c2, c3 = st.columns(3)
+    c1.metric("Est. AI usage this period (USD)", f"${ai['period_usd']}")
+    c2.metric(
+        "Monthly AI budget used",
+        f"{ai['monthly_budget_used_pct']}%" if ai["monthly_budget_used_pct"] is not None else "No budget set",
+    )
+    ratio = report["ai_spend_to_revenue"]["period"]
+    c3.metric("AI spend / revenue", f"{ratio['ratio_pct']}%" if ratio["available"] else "n/a")
+    if not ratio["available"] and ratio.get("reason"):
+        st.caption(ratio["reason"])
+
+    try:
+        csv_bytes = client.download_accounting_csv(biz["id"], month=month or None)
+        st.download_button(
+            "Download accounting CSV (actual entries only)",
+            data=csv_bytes,
+            file_name=f"{biz['slug']}_accounting_{month or 'all'}.csv",
+            mime="text/csv",
+        )
+    except ApiClientError as exc:
+        st.error(exc.detail)
+
+    st.markdown("**Agent reviews** — queued tasks run through the orchestrator like any other task.")
+    b1, b2 = st.columns(2)
+    if b1.button("Queue Finance review (free, deterministic)"):
+        _queue_review_task(client, biz, "finance", "Monthly finance review")
+    if b2.button("Queue Growth review (uses AI budget)"):
+        _queue_review_task(client, biz, "growth", "Growth review: improvements, bundles, research")
+
+
+def _queue_review_task(client: DashboardApiClient, biz: dict, role: str, title: str) -> None:
+    try:
+        client.create_task(
+            biz["id"], {"title": title, "task_type": role, "assigned_agent": role}
+        )
+        st.success(f"Queued {role} task. Run the orchestrator tick or let the worker pick it up.")
+    except ApiClientError as exc:
+        st.error(exc.detail)
+
+
 def _page_finance(client: DashboardApiClient) -> None:
     st.header("Actual Finance Ledger & Estimated AI Usage")
     st.caption(
@@ -518,7 +634,12 @@ def _page_finance(client: DashboardApiClient) -> None:
     if not _require_token():
         return
 
-    tab_actual, tab_ai = st.tabs(["Actual Finance Ledger", "Estimated AI Usage Costs"])
+    tab_report, tab_actual, tab_ai = st.tabs(
+        ["Finance Report", "Actual Finance Ledger", "Estimated AI Usage Costs"]
+    )
+
+    with tab_report:
+        _render_finance_report(client)
 
     with tab_actual:
         biz = _select_business(client)
@@ -688,13 +809,28 @@ def _page_deliverables(client: DashboardApiClient) -> None:
         with st.form("manual_deliverable_form"):
             chosen_gen = st.selectbox("Generator", list(gen_map.keys()))
             d_title = st.text_input("Deliverable title", value="Small Business Job Manager")
+            ctx_text = st.text_area(
+                "Generator context (JSON, optional)",
+                value="{}",
+                help=(
+                    "PDF guides need 'sections', spreadsheets need 'sheets', landing pages use "
+                    "'headline', 'benefits', 'features', 'faq'. See the README for the full shape."
+                ),
+            )
             if st.form_submit_button("Generate Files", type="primary"):
+                try:
+                    extra = json.loads(ctx_text or "{}")
+                    if not isinstance(extra, dict):
+                        raise ValueError("Context must be a JSON object.")
+                except ValueError as exc:
+                    st.error(f"Invalid context JSON: {exc}")
+                    return
                 try:
                     client.generate_deliverables(
                         biz["id"],
                         generator_key=gen_map[chosen_gen]["key"],
                         title=d_title,
-                        context={"currency": biz["currency"]},
+                        context={"currency": biz["currency"], **extra},
                     )
                     st.success("Deliverable files generated and validated.")
                     st.rerun()
@@ -783,6 +919,38 @@ def _page_orchestrator(client: DashboardApiClient) -> None:
         "Estimated AI usage only — never mixed with actual revenue/expenses. "
         "External publishing and spending always wait in the Approval Inbox."
     )
+
+    st.subheader("Per-business monthly AI budgets")
+    st.caption(
+        "Each business can set its own monthly AI budget (Businesses page). When a "
+        "business's estimated AI usage this month leaves too little budget for its next "
+        "task, its tasks wait while other businesses keep running."
+    )
+    budgets = status.get("business_budgets") or []
+    if not budgets:
+        st.info("No businesses yet.")
+    else:
+        st.dataframe(
+            [
+                {
+                    "business": b["business_name"],
+                    "status": b["business_status"],
+                    "monthly budget (USD)": (
+                        f"${b['monthly_budget_usd']}" if b["monthly_budget_usd"] is not None else "No limit"
+                    ),
+                    "estimated AI spend this month (USD)": f"${b['spent_month_usd']}",
+                    "remaining (USD)": (
+                        f"${b['monthly_remaining_usd']}" if b["monthly_remaining_usd"] is not None else "—"
+                    ),
+                    "budget reached": "Yes" if b["budget_reached"] else "No",
+                }
+                for b in budgets
+            ],
+            use_container_width=True,
+        )
+        reached = [b["business_name"] for b in budgets if b["budget_reached"]]
+        if reached:
+            st.warning("Monthly AI budget used up: " + ", ".join(reached))
 
     if st.button("Run one orchestrator step", type="primary"):
         try:

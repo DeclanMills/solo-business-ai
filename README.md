@@ -165,6 +165,7 @@ By default, `AGENT_PROVIDER=mock` and `AGENT_EXECUTION_ENABLED=false`, so no mon
    OPENAI_MODEL_PRODUCT=gpt-6.1-sol
    OPENAI_MODEL_PORTFOLIO_MANAGER=gpt-6.1-sol
    OPENAI_MODEL_MARKETING=gpt-6.1-sol
+   OPENAI_MODEL_GROWTH=gpt-6.1-sol
    # Optional, off by default: OpenAI Image API for marketing previews
    # OPENAI_IMAGE_GENERATION_ENABLED=true
    # OPENAI_MODEL_IMAGE=gpt-image-2
@@ -206,6 +207,7 @@ Safety limits (all in `.env`; see `.env.example`):
 |---|---|---|
 | `DAILY_AI_COST_LIMIT_USD` | `2.00` | Portfolio-wide estimated AI spend cap per UTC day |
 | `MONTHLY_AI_COST_LIMIT_USD` | `20.00` | Portfolio-wide estimated AI spend cap per calendar month |
+| _(per business)_ `monthly_budget_usd` | none | Optional per-business estimated AI spend cap per calendar month, set on the business. A business whose remaining budget cannot cover its next task's cost limit is skipped (other businesses keep running). Shown on the Orchestrator page. Counts only estimated AI usage, never actual financial entries. |
 | `DEFAULT_TASK_COST_LIMIT_USD` | per-task | A task only starts if its own limit fits in the remaining daily and monthly budget |
 | `MAX_WORKFLOW_DEPTH` | `4` | Stops handover chains from growing without limit |
 | `MAX_AGENT_TASKS_PER_BUSINESS_PER_DAY` | `20` | Caps agent-created tasks per business per day |
@@ -215,6 +217,36 @@ Safety limits (all in `.env`; see `.env.example`):
 | `OPENAI_IMAGE_GENERATION_ENABLED` | `false` | Opt-in OpenAI Image API for marketing previews (cost recorded as estimated AI usage; skipped if it would exceed the task limit). Requires `OPENAI_MODEL_IMAGE` |
 
 The worker also obeys the global emergency stop, `AGENT_EXECUTION_ENABLED`, and paused/archived businesses on every step. Dependencies can only point to earlier tasks in the same business, so plans cannot loop.
+
+## Generators, Finance Agent and Growth Agent (Milestone 9)
+
+### Deliverable generators
+
+The Product Agent picks the generator that fits the business. All output goes through automated QA and then the Approval Inbox.
+
+| Key | Output | Notes |
+|---|---|---|
+| `excel_job_manager` | Job/quote/invoice workbook | Ready-made small-business template |
+| `spreadsheet_builder` | Any multi-sheet `.xlsx` (trackers, planners, calculators) | Blank + worked-example versions. Formulas may only reference the same row and a short list of safe functions; user text is stored as plain text, so formula injection is inert |
+| `pdf_document` | PDF guide, ebook, manual, report or checklist | ReportLab; QA reads the text back and flags fake claims and placeholders |
+| `html_landing_page` | Self-contained landing/sales/waitlist page | No scripts or external resources; the button link must be `https://` or `#` |
+
+Invalid generator input is rejected with `422`. In the dashboard (**Deliverables → Manual Generate**) you can paste a JSON context for these generators.
+
+### Finance Agent (deterministic, free)
+
+The Finance Agent never calls an AI model and records no AI cost. It computes, with exact decimals:
+
+* actual revenue, expenses, net and net margin per currency (this month and all time), expenses by category and revenue by product;
+* estimated AI spend for the month, shown separately from actual money, and the share of the business's monthly AI budget used;
+* AI spend as a % of revenue, only when you have set `FINANCE_FX_RATES_TO_USD` for every revenue currency (otherwise it says why it is unavailable);
+* alerts: AI budget nearly used / used up, portfolio daily or monthly cap reached, net loss, AI spend ratio above the threshold, AI spend with no revenue yet.
+
+Every agent (including the Portfolio Manager) now receives this report in its context. Queue a `finance` task to save a monthly snapshot into business memory, or open **Finance & AI Costs → Finance Report** in the dashboard. The accounting CSV contains actual ledger entries only.
+
+### Growth Agent
+
+A `growth` task reviews actual performance (finance report, deliverables, memory) and proposes product v2s, bundles, pricing changes, research requests, or pausing a product. It never creates work directly: the orchestrator turns its proposals into a Portfolio Manager evaluation task, and the Portfolio Manager decides what to assign (plans still wait in the Approval Inbox unless standing permission is on). Growth uses AI budget like other live agents; Finance does not.
 
 ## Running locally with Docker
 
@@ -250,7 +282,7 @@ from scratch using the real migrations.
 
 ---
 
-## API (Milestones 1–8, main endpoints)
+## API (Milestones 1–9, main endpoints)
 
 | Method | Path | Auth | Purpose |
 |---|---|---|---|
@@ -281,6 +313,9 @@ from scratch using the real migrations.
 | GET | `/api/v1/orchestrator/status` | owner | Estimated AI spend vs daily/monthly caps, limits, and the runnable task queue |
 | POST | `/api/v1/orchestrator/tick` | owner | Run one orchestrator step (same logic as the background worker) |
 | GET | `/api/v1/businesses/{business_id}/memory` | owner | Business-scoped persistent agent memory |
+| GET | `/api/v1/businesses/{business_id}/finance/report?month=YYYY-MM` | owner | Deterministic P&L, margins, estimated AI spend and alerts |
+| GET | `/api/v1/businesses/{business_id}/finance/export.csv?month=YYYY-MM` | owner | Accounting CSV of actual ledger entries only |
+| GET | `/api/v1/portfolio/finance/report?month=YYYY-MM` | owner | Portfolio-wide finance report with per-business breakdown |
 
 ---
 

@@ -1,6 +1,7 @@
 """Owner-only orchestration endpoints (Milestone 8).
 
-* ``GET  /orchestrator/status``  — spend caps, standing permission, runnable queue.
+* ``GET  /orchestrator/status``  — spend caps (portfolio + per-business monthly
+  budgets), standing permission, runnable queue.
 * ``POST /orchestrator/tick``    — run ONE orchestrator step synchronously (same
   code path as the background worker; useful when the worker is not running).
 * ``GET  /businesses/{id}/memory`` — business-scoped persistent agent memory.
@@ -16,6 +17,7 @@ from sqlalchemy.orm import Session
 
 from app.agents.memory import list_memory
 from app.agents.orchestrator import (
+    get_business_budget_statuses,
     get_spend_status,
     list_runnable_tasks,
     resolve_task_role,
@@ -56,6 +58,18 @@ class RunnableTask(BaseModel):
     depends_on_task_id: UUID | None
 
 
+class BusinessBudget(BaseModel):
+    """Estimated AI usage this month vs. the business's own monthly AI budget."""
+
+    business_id: UUID
+    business_name: str
+    business_status: str
+    monthly_budget_usd: Decimal | None
+    spent_month_usd: Decimal
+    monthly_remaining_usd: Decimal | None
+    budget_reached: bool
+
+
 class OrchestratorStatus(BaseModel):
     agent_provider: str
     agent_execution_enabled: bool
@@ -69,6 +83,7 @@ class OrchestratorStatus(BaseModel):
     max_workflow_depth: int
     max_agent_tasks_per_business_per_day: int
     worker_poll_interval_seconds: int
+    business_budgets: list[BusinessBudget]
     runnable_tasks: list[RunnableTask]
 
 
@@ -92,6 +107,7 @@ def orchestrator_status(
     settings: Settings = Depends(get_app_settings),
 ) -> OrchestratorStatus:
     spend = get_spend_status(db, settings, owner=owner)
+    budgets = get_business_budget_statuses(db, owner=owner)
     runnable = list_runnable_tasks(db, owner=owner, limit=25)
     return OrchestratorStatus(
         agent_provider=settings.agent_provider,
@@ -106,6 +122,18 @@ def orchestrator_status(
         max_workflow_depth=settings.max_workflow_depth,
         max_agent_tasks_per_business_per_day=settings.max_agent_tasks_per_business_per_day,
         worker_poll_interval_seconds=settings.worker_poll_interval_seconds,
+        business_budgets=[
+            BusinessBudget(
+                business_id=b.business_id,
+                business_name=b.business_name,
+                business_status=b.business_status,
+                monthly_budget_usd=b.monthly_budget_usd,
+                spent_month_usd=b.spent_month_usd,
+                monthly_remaining_usd=b.monthly_remaining_usd,
+                budget_reached=b.budget_reached,
+            )
+            for b in budgets.values()
+        ],
         runnable_tasks=[
             RunnableTask(
                 id=t.id,
