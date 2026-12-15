@@ -28,7 +28,7 @@ router = APIRouter(tags=["approvals"])
 
 ApprovalStatus = Literal["pending", "approved", "rejected", "expired"]
 Reason = Annotated[
-    str, StringConstraints(strip_whitespace=True, min_length=10, max_length=1000)
+    str, StringConstraints(strip_whitespace=True, min_length=1, max_length=1000)
 ]
 ActionType = Annotated[
     str, StringConstraints(strip_whitespace=True, min_length=2, max_length=100)

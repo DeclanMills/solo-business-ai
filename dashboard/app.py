@@ -123,22 +123,22 @@ def _page_portfolio(client: DashboardApiClient) -> None:
     with st.expander("Change Global Emergency Stop (audited)"):
         with st.form("emergency_stop_form"):
             reason = st.text_input(
-                "Reason (minimum 10 characters)",
-                placeholder="Explain why you are activating or clearing the stop...",
+                "Reason (optional)",
+                placeholder="Optional note...",
             )
             c1, c2 = st.columns(2)
             activate_clicked = c1.form_submit_button("Activate Emergency Stop", type="primary")
             clear_clicked = c2.form_submit_button("Clear Emergency Stop")
             if activate_clicked:
                 try:
-                    client.activate_emergency_stop(reason)
+                    client.activate_emergency_stop(reason.strip() or "Activated by owner")
                     st.success("Emergency stop activated.")
                     st.rerun()
                 except ApiClientError as exc:
                     st.error(exc.detail)
             elif clear_clicked:
                 try:
-                    client.clear_emergency_stop(reason)
+                    client.clear_emergency_stop(reason.strip() or "Cleared by owner")
                     st.success("Emergency stop cleared.")
                     st.rerun()
                 except ApiClientError as exc:
@@ -263,18 +263,18 @@ def _page_businesses(client: DashboardApiClient) -> None:
     c_pause, c_archive = st.columns(2)
     with c_pause:
         with st.form("pause_resume_form"):
-            reason = st.text_input("Reason (10+ characters)", key="pause_reason")
+            reason = st.text_input("Reason (optional)", key="pause_reason")
             b1, b2 = st.columns(2)
             if b1.form_submit_button("Pause Business"):
                 try:
-                    client.pause_business(biz["id"], reason)
+                    client.pause_business(biz["id"], reason.strip() or "Paused by owner")
                     st.success("Business paused.")
                     st.rerun()
                 except ApiClientError as exc:
                     st.error(exc.detail)
             if b2.form_submit_button("Resume Business"):
                 try:
-                    client.resume_business(biz["id"], reason)
+                    client.resume_business(biz["id"], reason.strip() or "Resumed by owner")
                     st.success("Business resumed.")
                     st.rerun()
                 except ApiClientError as exc:
@@ -512,19 +512,19 @@ def _page_approvals(client: DashboardApiClient) -> None:
             st.write(appr["summary"])
             if appr["status"] == "pending":
                 reason = st.text_input(
-                    "Decision reason (10+ characters)", key=f"reason_{appr['id']}"
+                    "Reason (optional)", key=f"reason_{appr['id']}"
                 )
                 c1, c2 = st.columns(2)
                 if c1.button("Approve", key=f"approve_{appr['id']}", type="primary"):
                     try:
-                        client.approve_approval(appr["id"], reason)
+                        client.approve_approval(appr["id"], reason.strip() or "Approved")
                         st.success("Approved.")
                         st.rerun()
                     except ApiClientError as exc:
                         st.error(exc.detail)
                 if c2.button("Reject", key=f"reject_{appr['id']}"):
                     try:
-                        client.reject_approval(appr["id"], reason)
+                        client.reject_approval(appr["id"], reason.strip() or "Rejected")
                         st.success("Rejected.")
                         st.rerun()
                     except ApiClientError as exc:

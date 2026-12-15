@@ -81,7 +81,6 @@ def test_repeated_activation_is_still_audited(client, owner_headers, db_session)
         pytest.param({}, id="missing-reason"),
         pytest.param({"reason": ""}, id="empty"),
         pytest.param({"reason": "          "}, id="whitespace"),
-        pytest.param({"reason": "too short"}, id="too-short"),
         pytest.param({"reason": "x" * 1001}, id="too-long"),
         pytest.param({"reason": CLEAR_REASON, "extra": 1}, id="unknown-field"),
     ],

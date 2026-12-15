@@ -47,7 +47,7 @@ MoneyAmount = Annotated[
 
 
 Reason = Annotated[
-    str, StringConstraints(strip_whitespace=True, min_length=10, max_length=1000)
+    str, StringConstraints(strip_whitespace=True, min_length=1, max_length=1000)
 ]
 
 

@@ -20,12 +20,12 @@ def _create_biz(client, headers, slug: str, status: str = "active") -> str:
 def test_business_pause_and_resume_with_audit_and_enforcement(client, owner_headers, db_session):
     biz_id = _create_biz(client, owner_headers, "pause-test", status="active")
 
-    # Pause requires a reason (10+ chars)
+    # Pause requires a non-empty reason (short reasons like "ok" are allowed)
     assert (
         client.post(
             f"/api/v1/businesses/{biz_id}/pause",
             headers=owner_headers,
-            json={"reason": "short"},
+            json={"reason": "   "},
         ).status_code
         == 422
     )
