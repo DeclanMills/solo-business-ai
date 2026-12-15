@@ -203,10 +203,55 @@ class DashboardApiClient:
         )
 
     def run_task(
-        self, business_id: str, task_id: str, *, agent_role: str = "research"
+        self,
+        business_id: str,
+        task_id: str,
+        *,
+        agent_role: str = "research",
+        auto_handover: bool = False,
     ) -> dict[str, Any]:
         return self._request(
             "POST",
             f"/api/v1/businesses/{business_id}/tasks/{task_id}/run",
-            json_body={"agent_role": agent_role},
+            json_body={"agent_role": agent_role, "auto_handover": auto_handover},
         )
+
+    def handover_research_to_product(
+        self, business_id: str, task_id: str
+    ) -> dict[str, Any]:
+        return self._request(
+            "POST",
+            f"/api/v1/businesses/{business_id}/tasks/{task_id}/handover-to-product",
+        )
+
+    # --- Deliverables -------------------------------------------------------
+
+    def list_deliverable_generators(self) -> list[dict[str, Any]]:
+        return self._request("GET", "/api/v1/deliverables/generators")
+
+    def list_deliverables(self, business_id: str) -> list[dict[str, Any]]:
+        return self._request("GET", f"/api/v1/businesses/{business_id}/deliverables")
+
+    def generate_deliverables(
+        self, business_id: str, *, generator_key: str, title: str, context: dict[str, Any] | None = None
+    ) -> list[dict[str, Any]]:
+        return self._request(
+            "POST",
+            f"/api/v1/businesses/{business_id}/deliverables/generate",
+            json_body={
+                "generator_key": generator_key,
+                "title": title,
+                "context": context or {},
+            },
+        )
+
+    def download_deliverable_bytes(self, business_id: str, deliverable_id: str) -> bytes:
+        url = f"{self.base_url.rstrip('/')}/api/v1/businesses/{business_id}/deliverables/{deliverable_id}/download"
+        try:
+            with httpx.Client(timeout=self.timeout, transport=self.transport) as client:
+                response = client.get(url, headers=self._headers())
+        except httpx.HTTPError as exc:
+            raise ApiClientError(0, f"Download failed: {exc}") from exc
+        if response.status_code >= 400:
+            raise ApiClientError(response.status_code, response.text or "Download failed")
+        return response.content

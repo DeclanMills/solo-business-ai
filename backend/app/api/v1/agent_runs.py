@@ -12,12 +12,16 @@ from sqlalchemy.orm import Session
 
 from app.agents.factory import build_model_client, resolve_model_for_provider
 from app.agents.models import AgentRole, ModelConfigurationError
-from app.agents.runtime import TaskNotClaimableError, execute_task
+from app.agents.runtime import (
+    TaskNotClaimableError,
+    create_product_handover_task,
+    execute_task,
+)
 from app.api.deps import get_app_settings, get_db
 from app.auth.owner import Owner, require_owner
 from app.auth.permissions import BusinessContext, require_business_access
 from app.config import Settings
-from app.db.models import AgentRun
+from app.db.models import AgentRun, Task
 from app.db.scope import business_scope, owner_portfolio_scope
 from app.services.emergency_stop import (
     CapabilityDisabledError,
@@ -29,6 +33,7 @@ router = APIRouter(tags=["agent-runs"])
 
 class RunTaskRequest(BaseModel):
     agent_role: Literal["research", "product", "portfolio_manager"] = "research"
+    auto_handover: bool = False
 
 
 class AgentRunResponse(BaseModel):
@@ -122,6 +127,7 @@ def run_business_task(
     per-business pause/archive, cost/turn/timeout limits, and approval handoff.
     """
     role: AgentRole = body.agent_role if body is not None else "research"
+    auto_handover = body.auto_handover if body is not None else False
     try:
         model_client = build_model_client(settings)
         model_name = resolve_model_for_provider(settings, role)
@@ -133,6 +139,88 @@ def run_business_task(
             agent_role=role,
             model_client=model_client,
             model_override=model_name,
+        )
+        # Automated handover: Research -> Product -> Deliverable generation + QA -> Approval Inbox
+        if (
+            auto_handover
+            and role == "research"
+            and run.status == "completed"
+            and run.output_summary
+        ):
+            with business_scope(db, ctx.business_id) as scoped:
+                research_task = scoped.get(Task, task_id)
+            if research_task is not None:
+                product_task = create_product_handover_task(
+                    db,
+                    business_id=ctx.business_id,
+                    research_task=research_task,
+                    research_output=run.output_summary,
+                )
+                prod_model = resolve_model_for_provider(settings, "product")
+                run = execute_task(
+                    db,
+                    settings,
+                    business_id=ctx.business_id,
+                    task_id=product_task.id,
+                    agent_role="product",
+                    model_client=model_client,
+                    model_override=prod_model,
+                )
+    except (EmergencyStopActiveError, CapabilityDisabledError, TaskNotClaimableError) as exc:
+        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(exc)) from exc
+    except ModelConfigurationError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)
+        ) from exc
+
+    return AgentRunResponse.model_validate(run)
+
+
+@router.post(
+    "/businesses/{business_id}/tasks/{task_id}/handover-to-product",
+    response_model=AgentRunResponse,
+    status_code=status.HTTP_201_CREATED,
+)
+def manual_handover_research_to_product(
+    task_id: UUID,
+    ctx: BusinessContext = Depends(require_business_access),
+    db: Session = Depends(get_db),
+    settings: Settings = Depends(get_app_settings),
+) -> AgentRunResponse:
+    """Manual one-click handover from a completed Research task to the Product Agent."""
+    with business_scope(db, ctx.business_id) as scoped:
+        research_task = scoped.get(Task, task_id)
+        latest_run = db.execute(
+            scoped.select(AgentRun)
+            .where(AgentRun.task_id == task_id)
+            .order_by(AgentRun.started_at.desc())
+            .limit(1)
+        ).scalar_one_or_none()
+    if research_task is None or latest_run is None or not latest_run.output_summary:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Completed research run output not found for this task.",
+        )
+
+    try:
+        model_client = build_model_client(settings)
+        prod_model = resolve_model_for_provider(settings, "product")
+        product_task = create_product_handover_task(
+            db,
+            business_id=ctx.business_id,
+            research_task=research_task,
+            research_output=latest_run.output_summary,
+            actor_type="owner",
+            actor_id=str(ctx.owner.user_id),
+        )
+        run = execute_task(
+            db,
+            settings,
+            business_id=ctx.business_id,
+            task_id=product_task.id,
+            agent_role="product",
+            model_client=model_client,
+            model_override=prod_model,
         )
     except (EmergencyStopActiveError, CapabilityDisabledError, TaskNotClaimableError) as exc:
         raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(exc)) from exc

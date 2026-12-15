@@ -39,11 +39,13 @@ from app.db.models import (
     Approval,
     AuditLog,
     Business,
+    Deliverable,
     FinancialEntry,
     Product,
     Task,
 )
 from app.db.scope import business_scope, owner_portfolio_scope
+from app.deliverables.service import generate_and_store_deliverables
 from app.services import emergency_stop
 from app.services.emergency_stop import EmergencyStopActiveError
 
@@ -418,9 +420,51 @@ def execute_task(
                 trace_id=trace_id,
             )
 
-        # External action governance: NEVER execute directly; create pending approval
-        if turn_result.proposed_approval is not None:
-            proposed = turn_result.proposed_approval
+        # Agent-driven internal deliverable generation + automated QA + Approval Inbox handoff
+        created_deliverables: list[Deliverable] = []
+        if turn_result.deliverable_request is not None:
+            dreq = turn_result.deliverable_request
+            gen_ctx = {
+                "title": dreq.title,
+                "currency": business_context.get("business_currency") or "GBP",
+                **dreq.context,
+            }
+            created_deliverables = generate_and_store_deliverables(
+                session,
+                settings,
+                business_id=business_id,
+                generator_key=dreq.generator_key,
+                context=gen_ctx,
+                originating_task_id=task_id,
+                approval_status="pending_approval",
+                actor_type="agent",
+                actor_id=f"agent:{agent_role}",
+            )
+
+        # External action / deliverable governance: NEVER publish directly; create pending approval
+        effective_proposal = turn_result.proposed_approval
+        if effective_proposal is None and created_deliverables:
+            from app.agents.models import ProposedApproval
+
+            all_qa_ok = all(d.validation_status == "passed" for d in created_deliverables)
+            file_list = ", ".join(f"{d.file_name} (v{d.version})" for d in created_deliverables)
+            effective_proposal = ProposedApproval(
+                action_type="deliverable_review",
+                summary=(
+                    f"Generated {len(created_deliverables)} deliverable file(s) "
+                    f"[QA: {'PASSED' if all_qa_ok else 'FAILED'}]: {file_list}. "
+                    "Review and download before publishing externally."
+                ),
+                payload={
+                    "deliverable_ids": [str(d.id) for d in created_deliverables],
+                    "files": [d.file_name for d in created_deliverables],
+                    "validation_all_passed": all_qa_ok,
+                },
+                idempotency_key=f"deliverable-{task_id}-t{turn_number}",
+            )
+
+        if effective_proposal is not None:
+            proposed = effective_proposal
             appr_now = datetime.now(timezone.utc)
             with business_scope(session, business_id) as scoped:
                 approval = Approval(
@@ -437,6 +481,11 @@ def execute_task(
                 )
                 scoped.add(approval)
                 session.flush()
+                for deliv in created_deliverables:
+                    d_row = scoped.get(Deliverable, deliv.id)
+                    if d_row is not None:
+                        d_row.approval_id = approval.id
+                        d_row.approval_status = "pending_approval"
                 scoped.add(
                     AuditLog(
                         business_id=business_id,
@@ -450,6 +499,7 @@ def execute_task(
                             "summary": proposed.summary,
                             "task_id": str(task_id),
                             "run_id": str(run.id),
+                            "deliverable_count": len(created_deliverables),
                         },
                         created_at=appr_now,
                     )
@@ -584,3 +634,57 @@ def _handle_transient_error(
         session.commit()
     tracer.finish_trace(trace_id=trace_id, status="failed_error", metadata={"requeued": will_retry})
     return run_row
+
+
+def create_product_handover_task(
+    session: Session,
+    *,
+    business_id: UUID,
+    research_task: Task,
+    research_output: str,
+    actor_type: str = "agent",
+    actor_id: str = "agent:research",
+) -> Task:
+    """Create a follow-up Product Agent task pre-populated with completed Research findings."""
+    now = datetime.now(timezone.utc)
+    title = f"Build product & deliverables from: {research_task.title}"[:200]
+    description = (
+        "Develop the product specification, fair-market pricing, listing copy, and generate "
+        "downloadable deliverable files (using ```deliverable_request``` when applicable) "
+        "based on the completed Research findings below:\n\n"
+        f"{research_output}"
+    )
+    with business_scope(session, business_id) as scoped:
+        product_task = Task(
+            business_id=business_id,
+            title=title,
+            description=description,
+            task_type="product",
+            status="queued",
+            cost_limit_usd=research_task.cost_limit_usd,
+            max_turns=research_task.max_turns,
+            timeout_seconds=research_task.timeout_seconds,
+            retry_limit=research_task.retry_limit,
+            created_at=now,
+            updated_at=now,
+        )
+        scoped.add(product_task)
+        session.flush()
+        scoped.add(
+            AuditLog(
+                business_id=business_id,
+                actor_type=actor_type,
+                actor_id=actor_id,
+                event_type="task.auto_handover",
+                target_type="task",
+                target_id=str(product_task.id),
+                details={
+                    "source_task_id": str(research_task.id),
+                    "target_role": "product",
+                },
+                created_at=now,
+            )
+        )
+        session.commit()
+        session.refresh(product_task)
+    return product_task

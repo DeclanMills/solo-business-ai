@@ -67,6 +67,7 @@ def _render_sidebar() -> str:
             "Portfolio Overview",
             "Businesses",
             "Products & Tasks",
+            "Deliverables",
             "Approval Inbox",
             "Finance & AI Costs",
             "Agent Runs",
@@ -304,7 +305,10 @@ def _page_products_and_tasks(client: DashboardApiClient) -> None:
             p_desc = st.text_area("Product description (optional)")
             c1, c2, c3 = st.columns(3)
             p_status = c1.selectbox("Status", ["idea", "draft", "active", "paused", "retired"])
-            p_price = c2.text_input("Unit price (optional, e.g. 19.99)")
+            p_price = c2.text_input(
+                "Unit price (optional — leave blank for Research Agent to recommend)",
+                placeholder="Leave blank for fair-market research",
+            )
             p_cur = c3.text_input("Currency", value=biz["currency"], max_chars=3)
             if st.form_submit_button("Add Product"):
                 payload = {
@@ -346,10 +350,31 @@ def _page_products_and_tasks(client: DashboardApiClient) -> None:
             )
 
     with tab_tasks:
+        presets = {
+            "Custom task": ("", "research", ""),
+            "Competitor & Fair-Market Price Research": (
+                f"Research competitors and fair-market pricing for {biz['name']}",
+                "research",
+                f"Research real competitors, asking prices, buyer pain points, must-have features, and recommend a fair launch price for {biz['name']}.",
+            ),
+            "Build Product & Excel Workbook": (
+                f"Design and generate downloadable Excel workbook for {biz['name']}",
+                "product",
+                "Draft the product specification, sales listing copy, fair-market price, and invoke the excel_job_manager deliverable generator to build the Blank and Worked-Example workbooks.",
+            ),
+            "Portfolio Review": (
+                f"Weekly portfolio review for {biz['name']}",
+                "portfolio_manager",
+                "Review actual revenue, expenses, open tasks, and estimated AI spend, and recommend top 3 actions.",
+            ),
+        }
+        preset_choice = st.selectbox("Quick-fill preset (less typing)", list(presets.keys()))
+        p_title, p_type, p_desc = presets[preset_choice]
+
         with st.form("create_task_form"):
-            t_title = st.text_input("Task title")
-            t_type = st.text_input("Task type", value="research")
-            t_desc = st.text_area("Description (optional)")
+            t_title = st.text_input("Task title", value=p_title)
+            t_type = st.text_input("Task type", value=p_type)
+            t_desc = st.text_area("Description (optional)", value=p_desc)
             c1, c2 = st.columns(2)
             t_cost = c1.text_input("Cost limit USD (optional, e.g. 0.50)", value="0.50")
             t_turns = c2.number_input("Max turns", min_value=1, max_value=100, value=10)
@@ -381,7 +406,7 @@ def _page_products_and_tasks(client: DashboardApiClient) -> None:
             valid_roles = ["research", "product", "portfolio_manager"]
             for t in tasks:
                 with st.container(border=True):
-                    c1, c2, c3, c4 = st.columns([4, 1.5, 1.2, 1])
+                    c1, c2, c3, c4 = st.columns([4, 1.5, 1.4, 1])
                     c1.write(
                         f"**{t['title']}** (`{t['task_type']}`) — status: `{t['status']}` · "
                         f"limit: `${t['cost_limit_usd'] or 'default'}` · max turns: `{t['max_turns']}`"
@@ -399,15 +424,25 @@ def _page_products_and_tasks(client: DashboardApiClient) -> None:
                             key=f"role_{t['id']}",
                             label_visibility="collapsed",
                         )
+                        auto_ho = False
+                        if role_choice == "research":
+                            auto_ho = st.checkbox(
+                                "Auto-handover to Product Agent & generate deliverables",
+                                value=True,
+                                key=f"autoho_{t['id']}",
+                            )
                         if c3.button("Run Task", key=f"run_{t['id']}", type="primary"):
                             try:
                                 run_res = client.run_task(
-                                    biz["id"], t["id"], agent_role=role_choice
+                                    biz["id"],
+                                    t["id"],
+                                    agent_role=role_choice,
+                                    auto_handover=auto_ho,
                                 )
                                 st.success(
                                     f"Run finished ({run_res['status']}, provider={run_res['provider']}, "
                                     f"est. cost=${run_res['total_estimated_cost_usd']}). "
-                                    "Open Agent Runs to read the full output."
+                                    "Check Agent Runs, Deliverables, and Approval Inbox."
                                 )
                                 st.rerun()
                             except ApiClientError as exc:
@@ -609,6 +644,101 @@ def _page_agent_runs(client: DashboardApiClient) -> None:
                 st.markdown(r["output_summary"])
             else:
                 st.caption("No output text recorded for this run.")
+            if r["agent_role"] == "research" and r["status"] == "completed":
+                if st.button(
+                    "One-Click Handover to Product Agent",
+                    key=f"ho_{r['id']}",
+                    type="primary",
+                ):
+                    try:
+                        prod_run = client.handover_research_to_product(
+                            r["business_id"], r["task_id"]
+                        )
+                        st.success(
+                            f"Product Agent finished ({prod_run['status']}). "
+                            "Check Deliverables and Approval Inbox!"
+                        )
+                        st.rerun()
+                    except ApiClientError as exc:
+                        st.warning(f"Handover blocked: {exc.detail}")
+
+
+def _page_deliverables(client: DashboardApiClient) -> None:
+    st.header("Deliverables")
+    st.caption(
+        "Generated product files (versioned, business-isolated, and automatically QA-checked)."
+    )
+    if not _require_token():
+        return
+
+    biz = _select_business(client)
+    if biz is None:
+        return
+
+    try:
+        generators = client.list_deliverable_generators()
+        items = client.list_deliverables(biz["id"])
+    except ApiClientError as exc:
+        st.error(exc.detail)
+        return
+
+    with st.expander("Manual Generate Deliverable (optional — Product Agent also triggers this automatically)"):
+        gen_map = {f"{g['label']} ({g['key']})": g for g in generators}
+        with st.form("manual_deliverable_form"):
+            chosen_gen = st.selectbox("Generator", list(gen_map.keys()))
+            d_title = st.text_input("Deliverable title", value="Small Business Job Manager")
+            if st.form_submit_button("Generate Files", type="primary"):
+                try:
+                    client.generate_deliverables(
+                        biz["id"],
+                        generator_key=gen_map[chosen_gen]["key"],
+                        title=d_title,
+                        context={"currency": biz["currency"]},
+                    )
+                    st.success("Deliverable files generated and validated.")
+                    st.rerun()
+                except ApiClientError as exc:
+                    st.error(exc.detail)
+
+    if not items:
+        st.info(
+            "No deliverables generated for this business yet. Run a Research task with "
+            "Auto-Handover or run the Product Agent to generate files automatically."
+        )
+        return
+
+    for d in items:
+        with st.container(border=True):
+            c1, c2 = st.columns([4, 1.5])
+            qa_badge = "PASSED" if d["validation_status"] == "passed" else "FAILED"
+            c1.write(
+                f"**{d['title']}** (`{d['file_name']}`) · v{d['version']} · "
+                f"QA: `{qa_badge}` · Approval: `{d['approval_status']}` · "
+                f"{d['file_size_bytes']} bytes"
+            )
+            try:
+                file_bytes = client.download_deliverable_bytes(biz["id"], d["id"])
+                c2.download_button(
+                    label="Download",
+                    data=file_bytes,
+                    file_name=d["file_name"],
+                    mime=d["mime_type"],
+                    key=f"dl_{d['id']}",
+                    type="primary",
+                )
+            except ApiClientError as exc:
+                c2.error(exc.detail)
+
+            with st.expander("QA Validation Report & Manual Checks"):
+                report = d.get("validation_report") or {}
+                for chk in report.get("checks") or []:
+                    prefix = "PASS" if chk.get("passed") else "FAIL"
+                    st.write(f"- **[{prefix}]** `{chk.get('name')}`: {chk.get('detail')}")
+                manual = report.get("manual_checks_required") or []
+                if manual:
+                    st.caption("Checks that cannot be performed automatically:")
+                    for m in manual:
+                        st.write(f"  - {m}")
 
 
 def main() -> None:
@@ -621,6 +751,8 @@ def main() -> None:
         _page_businesses(client)
     elif page == "Products & Tasks":
         _page_products_and_tasks(client)
+    elif page == "Deliverables":
+        _page_deliverables(client)
     elif page == "Approval Inbox":
         _page_approvals(client)
     elif page == "Finance & AI Costs":

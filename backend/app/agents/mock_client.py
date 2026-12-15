@@ -6,9 +6,10 @@ API key or network access. Never pretends mock output is live web research.
 
 from decimal import Decimal
 
-from app.agents.models import ProposedApproval, TurnRequest, TurnResult
+from app.agents.models import DeliverableRequest, ProposedApproval, TurnRequest, TurnResult
 
 _APPROVAL_TRIGGER_KEYWORDS = ("publish", "launch", "spend", "send email", "deploy")
+_EXCEL_DELIVERABLE_KEYWORDS = ("excel", "workbook", "spreadsheet", "job manager")
 
 
 class OfflineMockModelClient:
@@ -16,8 +17,12 @@ class OfflineMockModelClient:
 
     def run_turn(self, request: TurnRequest) -> TurnResult:
         biz_name = request.business_context.get("business_name") or "Business"
+        currency = request.business_context.get("business_currency") or "GBP"
         text_to_check = f"{request.task_title} {request.task_description or ''}".lower()
         needs_approval = any(kw in text_to_check for kw in _APPROVAL_TRIGGER_KEYWORDS)
+        wants_excel = request.agent_role == "product" and any(
+            kw in text_to_check for kw in _EXCEL_DELIVERABLE_KEYWORDS
+        )
 
         if request.agent_role == "research":
             output = (
@@ -61,6 +66,14 @@ class OfflineMockModelClient:
                 idempotency_key=f"mock-{request.task_id}-t{request.turn_number}",
             )
 
+        deliverable_req = None
+        if wants_excel:
+            deliverable_req = DeliverableRequest(
+                generator_key="excel_job_manager",
+                title="Small Business Job Manager",
+                context={"currency": currency, "recommended_price": "24.00"},
+            )
+
         return TurnResult(
             provider=self.provider,
             model=request.model,
@@ -71,4 +84,5 @@ class OfflineMockModelClient:
             done=True,
             proposed_approval=proposed,
             web_search_calls=0,
+            deliverable_request=deliverable_req,
         )

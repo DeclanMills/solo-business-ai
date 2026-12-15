@@ -3,10 +3,10 @@
 A central management platform for a portfolio of small businesses run with
 the help of AI agents.
 
-**Current status: Milestone 6, Pluggable Live Agents (OpenAI + Built-in Web Search) & Offline Mock Mode.**
-It builds on Milestones 1–5 by adding business-type-agnostic role prompts (`research`, `product`, `portfolio_manager`), an offline zero-cost `mock` provider (default), a live OpenAI Responses API adapter (`AGENT_PROVIDER=openai`) with built-in web search (`web_search_preview`) for the Research Agent whose per-call search cost is included in exact `Decimal` cost tracking and task spending limits, an owner-only manual task execution endpoint (`POST /api/v1/businesses/{id}/tasks/{task_id}/run`), and dashboard Run Task + full output views.
+**Current status: Milestone 7, Extensible Deliverables, Automated Excel Workbook Generation & QA, and Research-to-Product Handover.**
+It builds on Milestones 1–6 by adding a business-scoped `deliverables` table (version history, SHA-256 checksums, QA validation reports, approval sync, and PostgreSQL RLS), an extensible `DeliverableGeneratorRegistry`, the customer-ready `excel_job_manager` generator (producing both Blank and Worked-Example `.xlsx` workbooks with live formulas, UK VAT On/Off toggle, partial payments, automatic OVERDUE highlighting, dropdowns, and Dashboard KPIs), automated QA validation with explicit manual compatibility checklists, agent-driven deliverable generation, automated Research → Product handover (plus manual one-click handover), optional product pricing (recommended by the Research Agent), quick-fill task presets, and the Streamlit **Deliverables** download view.
 
-Live execution remains disabled by default (`AGENT_PROVIDER=mock`, `AGENT_EXECUTION_ENABLED=false`, `EXTERNAL_ACTIONS_ENABLED=false`) and no API key is required for local development or testing.
+External publishing remains locked off (`EXTERNAL_ACTIONS_ENABLED=false`) and offline mock mode remains the default (`AGENT_PROVIDER=mock`).
 
 ---
 

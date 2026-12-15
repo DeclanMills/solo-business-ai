@@ -4,6 +4,7 @@ from app.api.v1 import (
     agent_runs,
     approvals,
     businesses,
+    deliverables,
     finance,
     health,
     portfolio,
@@ -21,4 +22,5 @@ router.include_router(tasks.router)
 router.include_router(approvals.router)
 router.include_router(finance.router)
 router.include_router(agent_runs.router)
+router.include_router(deliverables.router)
 router.include_router(portfolio.router)

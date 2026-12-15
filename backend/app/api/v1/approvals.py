@@ -161,6 +161,7 @@ def approve_request(
         ) from None
     except ApprovalStateError as exc:
         raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(exc)) from None
+    _sync_deliverable_status(db, business_id=approval.business_id, approval_id=approval.id, new_status="approved")
     return ApprovalResponse.model_validate(approval)
 
 
@@ -181,7 +182,24 @@ def reject_request(
         ) from None
     except ApprovalStateError as exc:
         raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(exc)) from None
+    _sync_deliverable_status(db, business_id=approval.business_id, approval_id=approval.id, new_status="rejected")
     return ApprovalResponse.model_validate(approval)
+
+
+def _sync_deliverable_status(db: Session, *, business_id: UUID, approval_id: UUID, new_status: str) -> None:
+    from app.db.models import Deliverable
+    from app.db.scope import business_scope
+
+    with business_scope(db, business_id) as scoped:
+        rows = list(
+            db.execute(scoped.select(Deliverable).where(Deliverable.approval_id == approval_id))
+            .scalars()
+            .all()
+        )
+        for row in rows:
+            row.approval_status = new_status
+        if rows:
+            db.commit()
 
 
 @router.post("/approvals/{approval_id}/execute", response_model=ApprovalExecutionResponse)

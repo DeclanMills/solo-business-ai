@@ -21,6 +21,7 @@ from typing import Any
 import httpx
 
 from app.agents.models import (
+    DeliverableRequest,
     ModelConfigurationError,
     ProposedApproval,
     TurnRequest,
@@ -33,6 +34,10 @@ _ONE_MILLION = Decimal("1000000")
 _COST_QUANTUM = Decimal("0.000001")
 _APPROVAL_BLOCK_RE = re.compile(
     r"```approval_proposal\s*(\{.*?\})\s*```",
+    re.DOTALL | re.IGNORECASE,
+)
+_DELIVERABLE_BLOCK_RE = re.compile(
+    r"```deliverable_request\s*(\{.*?\})\s*```",
     re.DOTALL | re.IGNORECASE,
 )
 
@@ -79,6 +84,30 @@ def extract_proposed_approval(
         summary=summary[:1000],
         payload=payload,
         idempotency_key=f"agent-{task_id}-t{turn_number}",
+    )
+
+
+def extract_deliverable_request(output_text: str) -> DeliverableRequest | None:
+    match = _DELIVERABLE_BLOCK_RE.search(output_text)
+    if not match:
+        return None
+    try:
+        data = json.loads(match.group(1))
+    except json.JSONDecodeError:
+        return None
+    if not isinstance(data, dict):
+        return None
+    generator_key = str(data.get("generator_key") or "").strip()
+    title = str(data.get("title") or "").strip()
+    if not generator_key or not title:
+        return None
+    context = data.get("context")
+    if not isinstance(context, dict):
+        context = {}
+    return DeliverableRequest(
+        generator_key=generator_key[:64],
+        title=title[:160],
+        context=context,
     )
 
 
@@ -176,6 +205,7 @@ class OpenAIResponsesClient:
         proposed_approval = extract_proposed_approval(
             output_text, task_id=request.task_id, turn_number=request.turn_number
         )
+        deliverable_request = extract_deliverable_request(output_text)
 
         return TurnResult(
             provider=self.provider,
@@ -187,4 +217,5 @@ class OpenAIResponsesClient:
             done=True,
             proposed_approval=proposed_approval,
             web_search_calls=web_search_calls,
+            deliverable_request=deliverable_request,
         )

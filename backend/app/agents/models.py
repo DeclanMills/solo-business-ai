@@ -65,6 +65,15 @@ class TurnRequest:
 
 
 @dataclass(frozen=True)
+class DeliverableRequest:
+    """Internal tool invocation emitted by an agent to generate product files."""
+
+    generator_key: str
+    title: str
+    context: dict[str, Any] = field(default_factory=dict)
+
+
+@dataclass(frozen=True)
 class TurnResult:
     provider: str
     model: str
@@ -75,6 +84,7 @@ class TurnResult:
     done: bool = True
     proposed_approval: ProposedApproval | None = None
     web_search_calls: int = 0
+    deliverable_request: DeliverableRequest | None = None
 
 
 class AgentModelClient(Protocol):

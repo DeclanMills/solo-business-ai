@@ -93,6 +93,9 @@ class Settings(BaseSettings):
     langfuse_secret_key: SecretStr | None = None
     langfuse_host: str | None = None
 
+    # --- Deliverables storage (Milestone 7) --------------------------------
+    deliverables_storage_dir: str = "./deliverables_storage"
+
     # --- Default agent task limits (enforced from Milestone 4) -------------
     default_task_cost_limit_usd: Decimal = Field(Decimal("0.50"), gt=0, le=100)
     default_task_max_turns: int = Field(10, ge=1, le=100)

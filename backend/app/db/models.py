@@ -332,6 +332,74 @@ class AgentRun(Base):
     finished_at: Mapped[datetime | None] = mapped_column(sa.DateTime(timezone=True))
 
 
+class Deliverable(Base):
+    __tablename__ = "deliverables"
+    __table_args__ = (
+        sa.ForeignKeyConstraint(
+            ["originating_task_id", "business_id"],
+            ["tasks.id", "tasks.business_id"],
+            name="fk_deliverables_task_same_business",
+            ondelete="RESTRICT",
+        ),
+        sa.ForeignKeyConstraint(
+            ["approval_id", "business_id"],
+            ["approvals.id", "approvals.business_id"],
+            name="fk_deliverables_approval_same_business",
+            ondelete="RESTRICT",
+        ),
+        sa.UniqueConstraint(
+            "business_id",
+            "generator_key",
+            "variant",
+            "version",
+            name="uq_deliverables_business_gen_variant_version",
+        ),
+        sa.CheckConstraint("version >= 1", name="ck_deliverables_version_positive"),
+        sa.CheckConstraint(
+            "file_size_bytes >= 0", name="ck_deliverables_size_non_negative"
+        ),
+        sa.CheckConstraint(
+            "validation_status IN ('passed', 'failed')",
+            name="ck_deliverables_validation_status",
+        ),
+        sa.CheckConstraint(
+            "approval_status IN ('draft', 'pending_approval', 'approved', 'rejected')",
+            name="ck_deliverables_approval_status",
+        ),
+    )
+
+    id: Mapped[uuid.UUID] = mapped_column(sa.Uuid, primary_key=True, default=uuid.uuid4)
+    business_id: Mapped[uuid.UUID] = mapped_column(
+        sa.Uuid, sa.ForeignKey("businesses.id", ondelete="RESTRICT"), nullable=False, index=True
+    )
+    originating_task_id: Mapped[uuid.UUID | None] = mapped_column(sa.Uuid, index=True)
+    approval_id: Mapped[uuid.UUID | None] = mapped_column(sa.Uuid, index=True)
+    generator_key: Mapped[str] = mapped_column(sa.String(64), nullable=False, index=True)
+    variant: Mapped[str] = mapped_column(sa.String(32), nullable=False, default="standard")
+    version: Mapped[int] = mapped_column(sa.Integer, nullable=False, default=1)
+    title: Mapped[str] = mapped_column(sa.String(200), nullable=False)
+    file_name: Mapped[str] = mapped_column(sa.String(255), nullable=False)
+    mime_type: Mapped[str] = mapped_column(sa.String(128), nullable=False)
+    file_size_bytes: Mapped[int] = mapped_column(sa.Integer, nullable=False)
+    storage_path: Mapped[str] = mapped_column(sa.String(500), nullable=False)
+    sha256_hex: Mapped[str] = mapped_column(sa.String(64), nullable=False)
+    validation_status: Mapped[str] = mapped_column(
+        sa.String(32), nullable=False, default="passed"
+    )
+    validation_report: Mapped[dict[str, Any]] = mapped_column(
+        JSONType, nullable=False, default=dict
+    )
+    approval_status: Mapped[str] = mapped_column(
+        sa.String(32), nullable=False, default="pending_approval"
+    )
+    metadata_json: Mapped[dict[str, Any]] = mapped_column(
+        JSONType, nullable=False, default=dict
+    )
+    created_at: Mapped[datetime] = mapped_column(
+        sa.DateTime(timezone=True), nullable=False, server_default=sa.func.now(), index=True
+    )
+
+
 class AuditLog(Base):
     __tablename__ = "audit_logs"
     __table_args__ = (

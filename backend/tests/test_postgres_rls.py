@@ -20,6 +20,7 @@ from app.db.models import (
     AIUsageCost,
     AgentRun,
     Approval,
+    Deliverable,
     FinancialEntry,
     Product,
     Task,
@@ -38,6 +39,7 @@ BUSINESS_TABLES = (
     "financial_entries",
     "ai_usage_costs",
     "agent_runs",
+    "deliverables",
 )
 
 
@@ -68,7 +70,7 @@ def pg_rls_setup(app, db_session):
     db_session.execute(
         text(
             f"GRANT SELECT, INSERT, UPDATE, DELETE ON "
-            f"businesses, products, tasks, approvals, financial_entries, ai_usage_costs, agent_runs "
+            f"businesses, products, tasks, approvals, financial_entries, ai_usage_costs, agent_runs, deliverables "
             f"TO {RLS_ROLE}"
         )
     )
@@ -142,6 +144,23 @@ def pg_rls_setup(app, db_session):
                         total_input_tokens=10,
                         total_output_tokens=10,
                         total_estimated_cost_usd=Decimal("0.002000"),
+                    ),
+                    Deliverable(
+                        business_id=biz.id,
+                        originating_task_id=task.id,
+                        generator_key="excel_job_manager",
+                        variant="blank",
+                        version=1,
+                        title=f"Workbook {biz.slug}",
+                        file_name="v1_test.xlsx",
+                        mime_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+                        file_size_bytes=1024,
+                        storage_path=f"{biz.id}/v1_test.xlsx",
+                        sha256_hex="0" * 64,
+                        validation_status="passed",
+                        validation_report={"passed": True, "checks": []},
+                        approval_status="draft",
+                        metadata_json={},
                     ),
                 ]
             )
