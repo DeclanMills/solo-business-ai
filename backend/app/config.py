@@ -40,7 +40,15 @@ _OPTIONAL_FIELDS = (
     "langfuse_public_key",
     "langfuse_secret_key",
     "langfuse_host",
+    "stripe_secret_key",
+    "stripe_webhook_secret",
+    "resend_api_key",
+    "email_from",
+    "email_reply_to",
+    "public_base_url",
 )
+
+STRIPE_KEY_PREFIXES = ("sk_test_", "sk_live_", "rk_test_", "rk_live_")
 
 
 def parse_fx_rates(value: str) -> dict[str, Decimal]:
@@ -130,6 +138,36 @@ class Settings(BaseSettings):
     # --- Deliverables storage (Milestone 7) --------------------------------
     deliverables_storage_dir: str = "./deliverables_storage"
 
+    # Where deliverable files live. "local" = DELIVERABLES_STORAGE_DIR on disk
+    # (local testing). "supabase" = a PRIVATE Supabase Storage bucket, required
+    # on Railway where the API and worker containers do not share a disk.
+    storage_backend: Literal["local", "supabase"] = "local"
+    supabase_storage_bucket: str = Field("deliverables", min_length=3, max_length=63)
+
+    # --- Storefront, payments and delivery (Milestone 10) -----------------
+    # Public URL of the API (storefront pages, Stripe redirects, download links),
+    # e.g. http://localhost:8000 locally or https://<api>.up.railway.app
+    public_base_url: str | None = None
+    stripe_secret_key: SecretStr | None = None
+    stripe_webhook_secret: SecretStr | None = None
+    stripe_api_base: str = "https://api.stripe.com"
+    # Live keys (sk_live_/rk_live_) are refused unless APP_ENV=production AND
+    # this is true. Test-mode keys work everywhere and never move real money.
+    stripe_live_mode_enabled: bool = False
+    stripe_webhook_tolerance_seconds: int = Field(300, ge=30, le=3600)
+    # "console" logs delivery emails (with the download link) instead of
+    # sending them: for local testing. "resend" sends real email via Resend.
+    email_provider: Literal["console", "resend"] = "console"
+    resend_api_key: SecretStr | None = None
+    resend_api_base: str = "https://api.resend.com"
+    email_from: str | None = None
+    email_reply_to: str | None = None
+    # Buyer download links: how long they last and how many file downloads.
+    download_link_ttl_hours: int = Field(72, ge=1, le=24 * 365)
+    download_link_max_downloads: int = Field(10, ge=1, le=1000)
+    # Lifetime of each Supabase Storage signed URL handed to a buyer.
+    signed_url_ttl_seconds: int = Field(120, ge=10, le=3600)
+
     # --- Default agent task limits (enforced from Milestone 4) -------------
     default_task_cost_limit_usd: Decimal = Field(Decimal("0.50"), gt=0, le=100)
     default_task_max_turns: int = Field(10, ge=1, le=100)
@@ -166,9 +204,10 @@ class Settings(BaseSettings):
     finance_ai_spend_ratio_warning_pct: Decimal = Field(Decimal("25"), gt=0, le=1000)
 
     # --- Capability locks --------------------------------------------------
-    # Both default to False. Agent execution can be opted-in from Milestone 4
-    # (and is still overridden by the global emergency stop). External actions
-    # remain locked off until explicitly unlocked in a later milestone.
+    # Both default to False. Agent execution can be opted-in from Milestone 4.
+    # External actions (Milestone 10: publish to Stripe, send delivery email)
+    # can be unlocked only when payments/delivery are fully configured, and are
+    # still gated by the emergency stop, business pause and the Approval Inbox.
     agent_execution_enabled: bool = False
     external_actions_enabled: bool = False
 
@@ -202,15 +241,54 @@ class Settings(BaseSettings):
             )
         return value
 
-    @field_validator("external_actions_enabled")
+    @field_validator("public_base_url")
     @classmethod
-    def _external_actions_locked(cls, value: bool) -> bool:
-        if value:
-            raise ValueError(
-                "EXTERNAL_ACTIONS_ENABLED cannot be enabled yet; "
-                "external side effects remain locked off"
-            )
+    def _check_public_base_url(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        value = value.strip().rstrip("/")
+        if not value.startswith(("http://", "https://")):
+            raise ValueError("PUBLIC_BASE_URL must start with http:// or https://")
         return value
+
+    @field_validator("stripe_secret_key")
+    @classmethod
+    def _check_stripe_key(cls, value: SecretStr | None) -> SecretStr | None:
+        if value is not None and not value.get_secret_value().startswith(STRIPE_KEY_PREFIXES):
+            raise ValueError("STRIPE_SECRET_KEY must be a Stripe secret or restricted key")
+        return value
+
+    @property
+    def stripe_live_key(self) -> bool:
+        return self.stripe_secret_key is not None and self.stripe_secret_key.get_secret_value()[
+            :8
+        ] in ("sk_live_", "rk_live_")
+
+    def external_actions_problems(self) -> list[str]:
+        """Everything that must be configured before external actions may be enabled."""
+        problems: list[str] = []
+        if self.stripe_secret_key is None:
+            problems.append("STRIPE_SECRET_KEY")
+        if self.stripe_webhook_secret is None:
+            problems.append("STRIPE_WEBHOOK_SECRET")
+        if self.public_base_url is None:
+            problems.append("PUBLIC_BASE_URL")
+        if self.email_provider == "resend" and (
+            self.resend_api_key is None or self.email_from is None
+        ):
+            problems.append("RESEND_API_KEY and EMAIL_FROM (EMAIL_PROVIDER=resend)")
+        if self.storage_backend == "supabase" and (
+            self.supabase_url is None or self.supabase_service_role_key is None
+        ):
+            problems.append("SUPABASE_URL and SUPABASE_SERVICE_ROLE_KEY (STORAGE_BACKEND=supabase)")
+        if self.app_env == "production":
+            if self.email_provider != "resend":
+                problems.append("EMAIL_PROVIDER=resend (production)")
+            if self.storage_backend != "supabase":
+                problems.append("STORAGE_BACKEND=supabase (production)")
+            if self.public_base_url is not None and not self.public_base_url.startswith("https://"):
+                problems.append("PUBLIC_BASE_URL must use https:// (production)")
+        return problems
 
     @model_validator(mode="after")
     def _environment_rules(self) -> "Settings":
@@ -232,6 +310,23 @@ class Settings(BaseSettings):
                 missing.append("OWNER_USER_ID")
             if missing:
                 raise ValueError("Production requires: " + ", ".join(missing))
+        if self.stripe_live_key and not (
+            self.app_env == "production" and self.stripe_live_mode_enabled
+        ):
+            raise ValueError(
+                "Live Stripe keys need APP_ENV=production and STRIPE_LIVE_MODE_ENABLED=true; "
+                "use a sk_test_ key for local testing"
+            )
+        if self.external_actions_enabled:
+            problems = self.external_actions_problems()
+            if problems:
+                raise ValueError(
+                    "EXTERNAL_ACTIONS_ENABLED=true requires: " + ", ".join(problems)
+                )
+        if self.storage_backend == "supabase" and (
+            self.supabase_url is None or self.supabase_service_role_key is None
+        ):
+            raise ValueError("STORAGE_BACKEND=supabase requires SUPABASE_URL and SUPABASE_SERVICE_ROLE_KEY")
         if self.daily_ai_cost_limit_usd > self.monthly_ai_cost_limit_usd:
             raise ValueError(
                 "DAILY_AI_COST_LIMIT_USD cannot exceed MONTHLY_AI_COST_LIMIT_USD"

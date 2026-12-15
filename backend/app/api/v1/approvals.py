@@ -20,6 +20,7 @@ from app.config import Settings
 from app.services import approvals as approval_service
 from app.services.approvals import (
     ApprovalExecutionBlockedError,
+    ApprovalExecutionFailedError,
     ApprovalNotFoundError,
     ApprovalStateError,
 )
@@ -151,6 +152,7 @@ def approve_request(
     body: ApprovalDecision,
     owner: Owner = Depends(require_owner),
     db: Session = Depends(get_db),
+    settings: Settings = Depends(get_app_settings),
 ) -> ApprovalResponse:
     try:
         approval = approval_service.approve_approval(
@@ -165,7 +167,49 @@ def approve_request(
     _sync_deliverable_status(db, business_id=approval.business_id, approval_id=approval.id, new_status="approved")
     # Milestone 8: resume the waiting task so the worker can run downstream tasks.
     on_approval_decided(db, approval=approval, decision="approved", owner=owner)
-    return ApprovalResponse.model_validate(approval)
+    _after_approval(db, settings, approval=approval, owner=owner)
+    return ApprovalResponse.model_validate(_reload(db, owner, approval.id))
+
+
+def _reload(db: Session, owner: Owner, approval_id: UUID):
+    from sqlalchemy import select
+
+    from app.db.models import Approval
+    from app.db.scope import owner_portfolio_scope
+
+    with owner_portfolio_scope(db, owner=owner):
+        row = db.execute(select(Approval).where(Approval.id == approval_id)).scalar_one()
+        db.refresh(row)
+        return row
+
+
+def _after_approval(db: Session, settings: Settings, *, approval, owner: Owner) -> None:
+    """Milestone 10 hands-off steps after an approval (never fail the approve call).
+
+    * Approved marketing assets -> the platform proposes the storefront listing.
+    * Approved publish/unpublish -> executed immediately (all gates still apply;
+      if blocked or failed, the approval shows it and can be executed later).
+    """
+    import logging
+
+    from app.storefront.listings import (
+        AUTO_EXECUTE_ACTIONS,
+        propose_listing_from_marketing_review,
+    )
+
+    log = logging.getLogger("solo.approvals")
+    try:
+        propose_listing_from_marketing_review(db, settings, approval=approval)
+    except Exception:  # noqa: BLE001
+        db.rollback()
+        log.exception("Could not propose a storefront listing for approval %s", approval.id)
+    if approval.action_type in AUTO_EXECUTE_ACTIONS and settings.external_actions_enabled:
+        try:
+            approval_service.execute_approval(
+                db, owner=owner, approval_id=approval.id, settings=settings
+            )
+        except (ApprovalExecutionBlockedError, ApprovalExecutionFailedError, ApprovalStateError):
+            pass
 
 
 @router.post("/approvals/{approval_id}/reject", response_model=ApprovalResponse)
@@ -225,6 +269,11 @@ def execute_approved_request(
         raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(exc)) from None
     except ApprovalExecutionBlockedError as exc:
         raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(exc)) from None
+    except ApprovalExecutionFailedError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_502_BAD_GATEWAY,
+            detail=f"Execution failed and can be retried safely: {exc}",
+        ) from None
     return ApprovalExecutionResponse(
         approval=ApprovalResponse.model_validate(outcome.approval),
         already_executed=outcome.already_executed,

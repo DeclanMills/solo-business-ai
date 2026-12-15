@@ -11,6 +11,7 @@ from contextlib import asynccontextmanager
 from fastapi import FastAPI
 
 from app import __version__
+from app.api.public import router as public_router
 from app.api.v1 import router as v1_router
 from app.auth.middleware import SupabaseJWTMiddleware
 from app.config import Settings, get_settings
@@ -42,4 +43,6 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     app.state.session_factory = create_session_factory(engine)
     app.add_middleware(SupabaseJWTMiddleware)
     app.include_router(v1_router)
+    # Milestone 10: public storefront pages, Stripe webhook, buyer downloads.
+    app.include_router(public_router)
     return app

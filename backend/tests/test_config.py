@@ -56,6 +56,7 @@ def test_agent_execution_can_be_opted_in_while_external_actions_stay_locked():
     assert s.agent_execution_enabled is True
     assert s.external_actions_enabled is False
 
+    # External actions cannot be unlocked until payments/delivery are configured.
     with pytest.raises(ValidationError, match="EXTERNAL_ACTIONS_ENABLED"):
         build(
             app_env="development",

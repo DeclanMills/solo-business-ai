@@ -5,7 +5,9 @@ from typing import Any
 from uuid import UUID
 
 from fastapi import APIRouter, Depends, HTTPException, status
-from fastapi.responses import FileResponse
+from fastapi.responses import Response
+
+from app.integrations.storage import StorageError
 from pydantic import BaseModel, ConfigDict, Field
 from sqlalchemy.orm import Session
 
@@ -23,7 +25,7 @@ from app.deliverables.common import DeliverableSpecError
 from app.deliverables.registry import UnknownGeneratorError, get_default_registry
 from app.deliverables.service import (
     generate_and_store_deliverables,
-    resolve_deliverable_path,
+    read_deliverable_bytes,
 )
 
 router = APIRouter(tags=["deliverables"])
@@ -130,21 +132,22 @@ def download_deliverable(
     ctx: BusinessContext = Depends(require_business_access),
     db: Session = Depends(get_db),
     settings: Settings = Depends(get_app_settings),
-) -> FileResponse:
+) -> Response:
     with business_scope(db, ctx.business_id) as scoped:
         row = scoped.get(Deliverable, deliverable_id)
     if row is None:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND, detail="Deliverable not found."
         )
-    file_path = resolve_deliverable_path(settings, row)
-    if not file_path.exists():
+    try:
+        data = read_deliverable_bytes(settings, row)
+    except StorageError:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
             detail="Deliverable file is missing from storage.",
-        )
-    return FileResponse(
-        path=str(file_path),
+        ) from None
+    return Response(
+        content=data,
         media_type=row.mime_type,
-        filename=row.file_name,
+        headers={"Content-Disposition": f'attachment; filename="{row.file_name}"'},
     )

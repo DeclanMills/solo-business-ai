@@ -870,5 +870,7 @@ def create_product_handover_task(
             )
         )
         session.commit()
-        session.refresh(product_task)
+        # Re-enter the scope: it is transaction-local and ends at commit (RLS).
+        with business_scope(session, business_id):
+            session.refresh(product_task)
     return product_task

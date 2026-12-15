@@ -11,6 +11,42 @@ from typing import Any
 import httpx
 
 
+def supabase_sign_in(
+    supabase_url: str,
+    anon_key: str,
+    email: str,
+    password: str,
+    *,
+    transport: httpx.BaseTransport | None = None,
+) -> dict[str, Any]:
+    """Email/password sign-in against Supabase Auth; returns the session JSON.
+
+    Only the public anon key is used. The returned ``access_token`` is the
+    owner JWT the backend verifies.
+    """
+    url = f"{supabase_url.rstrip('/')}/auth/v1/token?grant_type=password"
+    try:
+        with httpx.Client(timeout=15.0, transport=transport) as client:
+            response = client.post(
+                url,
+                headers={"apikey": anon_key, "Content-Type": "application/json"},
+                json={"email": email, "password": password},
+            )
+    except httpx.HTTPError as exc:
+        raise ApiClientError(0, f"Could not reach Supabase: {exc.__class__.__name__}") from exc
+    if response.status_code >= 400:
+        try:
+            body = response.json()
+            detail = body.get("error_description") or body.get("msg") or body.get("message") or "Sign-in failed"
+        except Exception:
+            detail = "Sign-in failed"
+        raise ApiClientError(response.status_code, str(detail))
+    data = response.json()
+    if not data.get("access_token"):
+        raise ApiClientError(502, "Supabase did not return an access token")
+    return data
+
+
 class ApiClientError(RuntimeError):
     def __init__(self, status_code: int, detail: str) -> None:
         self.status_code = status_code
@@ -292,3 +328,28 @@ class DashboardApiClient:
         if response.status_code >= 400:
             raise ApiClientError(response.status_code, response.text or "Download failed")
         return response.content
+
+    # --- Storefront (Milestone 10) ------------------------------------------
+
+    def list_listings(self, business_id: str) -> list[dict[str, Any]]:
+        return self._request("GET", f"/api/v1/businesses/{business_id}/storefront/listings")
+
+    def propose_listing(self, business_id: str, payload: dict[str, Any]) -> dict[str, Any]:
+        return self._request(
+            "POST", f"/api/v1/businesses/{business_id}/storefront/listings/propose", json_body=payload
+        )
+
+    def propose_unpublish(self, business_id: str, listing_id: str, reason: str | None = None) -> dict[str, Any]:
+        return self._request(
+            "POST",
+            f"/api/v1/businesses/{business_id}/storefront/listings/{listing_id}/unpublish",
+            json_body={"reason": reason or None},
+        )
+
+    def list_orders(self, business_id: str) -> list[dict[str, Any]]:
+        return self._request("GET", f"/api/v1/businesses/{business_id}/storefront/orders")
+
+    def retry_delivery(self, business_id: str, order_id: str) -> dict[str, Any]:
+        return self._request(
+            "POST", f"/api/v1/businesses/{business_id}/storefront/orders/{order_id}/deliver"
+        )

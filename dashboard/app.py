@@ -13,10 +13,15 @@ import os
 
 import streamlit as st
 
-from api_client import ApiClientError, DashboardApiClient
+from api_client import ApiClientError, DashboardApiClient, supabase_sign_in
 from command_centre import page_command_centre
+from storefront_page import page_storefront
 
 DEFAULT_API_URL = os.environ.get("API_BASE_URL", "http://127.0.0.1:8000")
+# Optional Supabase email/password sign-in (public anon key only; never the
+# service-role key). Without these, paste a token instead.
+SUPABASE_URL = os.environ.get("SUPABASE_URL", "").strip()
+SUPABASE_ANON_KEY = os.environ.get("SUPABASE_ANON_KEY", "").strip()
 
 st.set_page_config(
     page_title="Solo Business AI — Owner Dashboard",
@@ -37,6 +42,26 @@ def _get_client() -> DashboardApiClient:
     )
 
 
+def _render_sign_in() -> None:
+    with st.sidebar.expander("Sign in", expanded=not st.session_state.get("owner_token")):
+        with st.form("supabase_sign_in"):
+            email = st.text_input("Email")
+            password = st.text_input("Password", type="password")
+            submitted = st.form_submit_button("Sign in")
+        if submitted:
+            try:
+                session = supabase_sign_in(SUPABASE_URL, SUPABASE_ANON_KEY, email.strip(), password)
+            except ApiClientError as exc:
+                st.error(exc.detail)
+                return
+            st.session_state["owner_token"] = session["access_token"]
+            st.success("Signed in.")
+            st.rerun()
+        if st.session_state.get("owner_token") and st.button("Sign out"):
+            st.session_state["owner_token"] = ""
+            st.rerun()
+
+
 def _render_sidebar() -> str:
     st.sidebar.title("Solo Business AI")
     st.sidebar.caption("Owner Control Panel")
@@ -46,12 +71,15 @@ def _render_sidebar() -> str:
         value=st.session_state.get("api_base_url", DEFAULT_API_URL),
         key="api_base_url",
     )
+    if SUPABASE_URL and SUPABASE_ANON_KEY:
+        _render_sign_in()
     st.sidebar.text_input(
         "Owner Bearer Token",
         value=st.session_state.get("owner_token", ""),
         type="password",
         key="owner_token",
-        help="Locally, generate one in backend/ with: python -m app.cli.dev_token --minutes 60",
+        help="Filled in by Sign in, or locally generate one in backend/ with: "
+        "python -m app.cli.dev_token --minutes 60",
     )
 
     client = _get_client()
@@ -72,6 +100,7 @@ def _render_sidebar() -> str:
             "Products & Tasks",
             "Deliverables",
             "Approval Inbox",
+            "Storefront & Orders",
             "Finance & AI Costs",
             "Agent Runs",
             "Orchestrator",
@@ -512,6 +541,11 @@ def _page_approvals(client: DashboardApiClient) -> None:
                 f"execution: `{appr['execution_status']}` · requested by `{appr['requested_by']}`"
             )
             st.write(appr["summary"])
+            result = appr.get("execution_result") or {}
+            if appr["execution_status"] == "failed" and result.get("error"):
+                st.error(f"Execution failed (safe to retry): {result['error']}")
+            if appr["action_type"] == "publish_listing" and result.get("url"):
+                st.success(f"Live: {result['url']}")
             if appr["status"] == "pending":
                 reason = st.text_input(
                     "Reason (optional)", key=f"reason_{appr['id']}"
@@ -519,8 +553,11 @@ def _page_approvals(client: DashboardApiClient) -> None:
                 c1, c2 = st.columns(2)
                 if c1.button("Approve", key=f"approve_{appr['id']}", type="primary"):
                     try:
-                        client.approve_approval(appr["id"], reason.strip() or "Approved")
-                        st.success("Approved.")
+                        res = client.approve_approval(appr["id"], reason.strip() or "Approved")
+                        if res.get("execution_status") == "executed":
+                            st.success("Approved and executed.")
+                        else:
+                            st.success("Approved.")
                         st.rerun()
                     except ApiClientError as exc:
                         st.error(exc.detail)
@@ -532,7 +569,8 @@ def _page_approvals(client: DashboardApiClient) -> None:
                     except ApiClientError as exc:
                         st.error(exc.detail)
             elif appr["status"] == "approved" and appr["execution_status"] != "executed":
-                if st.button("Attempt Execute", key=f"exec_{appr['id']}"):
+                label = "Retry" if appr["execution_status"] == "failed" else "Attempt Execute"
+                if st.button(label, key=f"exec_{appr['id']}"):
                     try:
                         res = client.execute_approval(appr["id"])
                         st.success(f"Executed (already_executed={res['already_executed']}).")
@@ -1018,6 +1056,11 @@ def main() -> None:
         _page_deliverables(client)
     elif page == "Approval Inbox":
         _page_approvals(client)
+    elif page == "Storefront & Orders":
+        if _require_token():
+            biz = _select_business(client, key="storefront_biz")
+            if biz is not None:
+                page_storefront(client, biz)
     elif page == "Finance & AI Costs":
         _page_finance(client)
     elif page == "Agent Runs":

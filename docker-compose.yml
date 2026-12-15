@@ -29,6 +29,10 @@ services:
     environment:
       # Inside Docker the API talks to the "db" service, overriding .env.
       DATABASE_URL: postgresql://${POSTGRES_USER:-solo}:${POSTGRES_PASSWORD}@db:5432/${POSTGRES_DB:-solo_business}
+      DELIVERABLES_STORAGE_DIR: /app/deliverables_storage
+    volumes:
+      # Shared with the worker: files the worker generates are served by the API.
+      - deliverables:/app/deliverables_storage
     ports:
       - "127.0.0.1:8000:8000"
     depends_on:
@@ -43,6 +47,9 @@ services:
     env_file: .env
     environment:
       DATABASE_URL: postgresql://${POSTGRES_USER:-solo}:${POSTGRES_PASSWORD}@db:5432/${POSTGRES_DB:-solo_business}
+      DELIVERABLES_STORAGE_DIR: /app/deliverables_storage
+    volumes:
+      - deliverables:/app/deliverables_storage
     command: ["python", "-m", "app.agents.worker"]
     restart: unless-stopped
     depends_on:
@@ -55,6 +62,9 @@ services:
     build: ./dashboard
     environment:
       API_BASE_URL: http://api:8000
+      # Optional: email/password sign-in (public anon key only).
+      SUPABASE_URL: ${SUPABASE_URL:-}
+      SUPABASE_ANON_KEY: ${SUPABASE_ANON_KEY:-}
     ports:
       - "127.0.0.1:8501:8501"
     depends_on:
@@ -76,3 +86,4 @@ services:
 
 volumes:
   pgdata:
+  deliverables:

@@ -12,27 +12,25 @@ from sqlalchemy.orm import Session
 from app.config import Settings
 from app.db.models import AuditLog, Deliverable
 from app.db.scope import business_scope
+from app.integrations.storage import get_storage
 from app.deliverables.registry import (
     DeliverableGeneratorRegistry,
     get_default_registry,
 )
 
 
-def _safe_business_dir(settings: Settings, business_id: UUID) -> Path:
-    root = Path(settings.deliverables_storage_dir).resolve()
-    biz_dir = (root / str(business_id)).resolve()
-    if not str(biz_dir).startswith(str(root)):
-        raise ValueError("Invalid deliverable storage path.")
-    biz_dir.mkdir(parents=True, exist_ok=True)
-    return biz_dir
-
-
 def resolve_deliverable_path(settings: Settings, deliverable: Deliverable) -> Path:
+    """Local-disk path of a deliverable (LocalStorage only)."""
     root = Path(settings.deliverables_storage_dir).resolve()
     candidate = (root / deliverable.storage_path).resolve()
-    if not str(candidate).startswith(str(root)):
+    if not candidate.is_relative_to(root):
         raise ValueError("Deliverable path escapes storage root.")
     return candidate
+
+
+def read_deliverable_bytes(settings: Settings, deliverable: Deliverable) -> bytes:
+    """Read a deliverable's file from the configured storage backend."""
+    return get_storage(settings).get(deliverable.storage_path)
 
 
 def generate_and_store_deliverables(
@@ -54,7 +52,7 @@ def generate_and_store_deliverables(
     generator = active_registry.get(generator_key)
     generated_files = generator.generate(context)
 
-    biz_dir = _safe_business_dir(settings, business_id)
+    storage = get_storage(settings)
     now = datetime.now(timezone.utc)
     created_rows: list[Deliverable] = []
 
@@ -74,8 +72,7 @@ def generate_and_store_deliverables(
 
             versioned_name = f"v{next_version}_{gf.file_name}"
             rel_path = f"{business_id}/{versioned_name}"
-            abs_path = (biz_dir / versioned_name).resolve()
-            abs_path.write_bytes(gf.content_bytes)
+            storage.put(rel_path, gf.content_bytes, gf.mime_type)
             sha256_hex = hashlib.sha256(gf.content_bytes).hexdigest()
 
             row = Deliverable(
@@ -124,6 +121,9 @@ def generate_and_store_deliverables(
             created_rows.append(row)
 
         session.commit()
+    # The scope is transaction-local, so re-enter it after the commit; otherwise
+    # a NOBYPASSRLS role (production) cannot see the rows it just wrote.
+    with business_scope(session, business_id):
         for r in created_rows:
             session.refresh(r)
     return created_rows

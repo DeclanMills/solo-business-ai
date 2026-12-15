@@ -265,11 +265,205 @@ The dashboard opens on **AI Command Centre**: a live, auto-refreshing (5–60 s)
 
 It shows system health (emergency stop, execution flag, provider, open tasks, pending approvals, last activity, AI spend vs daily/monthly caps), an org chart coloured by live state (working / awaiting approval / queued / idle / stopped), a ranked leaderboard (queue, 7-day runs, success rate, failures, average duration and turns, tokens, estimated cost today/month), a card per agent with its current tasks, configured model and last output/telemetry, and a recent-activity feed. Data comes from the read-only owner endpoint `GET /api/v1/agents/overview`; every figure is from database rows (no estimates beyond the existing AI cost estimates).
 
+## First live storefront: Stripe Checkout + signed delivery (Milestone 10)
+
+Approved products go live as public storefront pages, sell through **Stripe
+Checkout**, and are delivered automatically by email with an expiring download
+link. Revenue, Stripe fees and refunds are booked into `financial_entries`
+(`source='stripe'`, `external_ref` = Stripe id) from **verified Stripe webhooks
+only**; estimated AI costs stay in `ai_usage_costs`.
+
+How a sale flows:
+
+1. The Marketing Agent's assets are approved in the Approval Inbox. The
+   platform proposes a `publish_listing` approval automatically (title, copy,
+   price, files, preview image). You can also propose one on **Storefront &
+   Orders → Propose a listing**.
+2. You approve it. With `EXTERNAL_ACTIONS_ENABLED=true` it executes straight
+   away: a Stripe Product and Price are created (each call carries a
+   deterministic `Idempotency-Key`, so a retry never creates duplicates) and
+   the page goes live at `PUBLIC_BASE_URL/store/<slug>`. If Stripe fails, the
+   approval shows **failed** with the error and a **Retry** button.
+3. A buyer clicks **Buy now** → Stripe Checkout → pays.
+4. Stripe sends `checkout.session.completed` to `/webhooks/stripe`. The
+   signature is verified, the event is de-duplicated (`stripe_events`), an
+   order and a revenue entry are written, and the buyer is emailed a link to
+   `/d/<token>` (72 h, 10 downloads by default). Files are served from the
+   PRIVATE bucket through 2-minute signed URLs.
+5. `charge.updated` (sent once Stripe has the balance transaction) books the Stripe fee as an expense;
+   `charge.refunded` books the refund and revokes the download link.
+
+Safety rules that still apply: nothing is published without an approved
+approval; the emergency stop, business pause and `EXTERNAL_ACTIONS_ENABLED`
+block publishing **and** checkout; delivery during an emergency stop is held
+as `pending` and you release it with **Deliver now** on the Orders tab.
+Unpublishing is also an approval (`unpublish_listing`); it archives the Stripe
+Price and takes the page down. Live Stripe keys are refused unless
+`APP_ENV=production` and `STRIPE_LIVE_MODE_ENABLED=true`.
+
+### Step 1 — Full local test (Stripe test mode, no real money, no email sent)
+
+Everything runs on your PC. Stripe is in **test mode**, delivery emails are
+printed in the API window (`EMAIL_PROVIDER=console`) and files stay on disk
+(`STORAGE_BACKEND=local`).
+
+One-time:
+
+1. Create a free Stripe account, stay in **Test mode**, and copy the secret
+   key (`sk_test_...`) from Developers → API keys.
+2. Install the Stripe CLI: download `stripe_<version>_windows_x86_64.zip` from
+   https://github.com/stripe/stripe-cli/releases/latest, unzip `stripe.exe`
+   into a folder on your PATH (or `scoop install stripe`), then run
+   `stripe login`.
+
+Window 1 — forward webhooks to your local API and copy the `whsec_...` it
+prints:
+
+```powershell
+stripe listen --forward-to localhost:8000/webhooks/stripe
+```
+
+Edit `.env` (in `solo-business-ai\`):
+
+```
+APP_ENV=development
+STRIPE_SECRET_KEY=sk_test_...
+STRIPE_WEBHOOK_SECRET=whsec_...          # from stripe listen
+PUBLIC_BASE_URL=http://localhost:8000
+EMAIL_PROVIDER=console
+STORAGE_BACKEND=local
+EXTERNAL_ACTIONS_ENABLED=true
+```
+
+Window 2 — API (from `solo-business-ai\backend`):
+
+```powershell
+.\.venv\Scripts\Activate.ps1
+pip install -r requirements-dev.txt
+alembic upgrade head
+python -m app.cli.preflight
+uvicorn app.main:create_app --factory --port 8000
+```
+
+Window 3 — dashboard (from `solo-business-ai\backend`):
+
+```powershell
+.\.venv\Scripts\Activate.ps1
+python -m app.cli.dev_token --minutes 240
+cd ..\dashboard
+streamlit run app.py
+```
+
+Then in the dashboard (http://localhost:8501, paste the token):
+
+1. **Portfolio Overview**: clear the emergency stop (it starts active).
+2. **Businesses**: create a test business.
+3. **Deliverables**: generate a product file (or let the agents do it).
+4. **Storefront & Orders → Propose a listing**: pick the file, price `5.00`.
+5. **Approval Inbox**: approve it. It shows `Live: http://localhost:8000/store/<slug>`.
+6. Open that page, click **Buy now**, pay with card `4242 4242 4242 4242`,
+   any future expiry, any CVC, any postcode.
+7. Window 1 shows the webhooks; window 2 prints the delivery email with the
+   download link. Open it and download the file.
+8. **Storefront & Orders → Orders** shows the order, the Stripe fee and
+   delivery `sent`; **Finance** shows the revenue and fee entries.
+9. Refund it in the Stripe Dashboard (test mode). The refund appears in
+   Finance and the download link stops working (HTTP 410).
+
+Docker alternative: `docker compose up --build` runs PostgreSQL, the API,
+the worker and the dashboard with the same `.env` (the API and worker share a
+`deliverables` volume). Run `stripe listen` on the host exactly as above.
+
+### Step 2 — Production: Supabase + Railway
+
+**Supabase** (free tier is fine):
+
+1. Create a project. Authentication → Users → **Add user** (your email and a
+   password). Copy the user's id → `OWNER_USER_ID`.
+2. SQL Editor: open `deploy/supabase_setup.sql`, replace
+   `CHANGE_ME_STRONG_PASSWORD`, and **run it after the first Railway deploy**
+   (it needs the tables; re-running it is safe). It creates the
+   `solo_app` role (`NOSUPERUSER NOBYPASSRLS`), grants it data access only,
+   removes `anon`/`authenticated` access to the platform tables, and creates
+   the PRIVATE `deliverables` bucket.
+3. From Connect → **Session pooler** (port 5432, IPv4) copy the connection
+   string twice: as `postgres` → `MIGRATION_DATABASE_URL`, and with user
+   `solo_app.<project-ref>` and your new password → `DATABASE_URL`.
+4. Project Settings → API: copy the URL, `anon` key and `service_role` key.
+   For tokens: if your project uses the legacy JWT secret, set
+   `AUTH_JWT_SECRET`; otherwise set
+   `AUTH_JWKS_URL=https://<ref>.supabase.co/auth/v1/.well-known/jwks.json`.
+
+**Resend**: add and verify your sending domain, create an API key, and set
+`EMAIL_FROM` to an address on that domain.
+
+**Railway** — one project, three services from this GitHub repo:
+
+| Service | Root directory | Config file | Notes |
+|---|---|---|---|
+| `api` | `/solo-business-ai/backend` | `/solo-business-ai/backend/railway.api.json` | Generate a public domain. Runs migrations on start. |
+| `worker` | `/solo-business-ai/backend` | `/solo-business-ai/backend/railway.worker.json` | No public domain. |
+| `dashboard` | `/solo-business-ai/dashboard` | `/solo-business-ai/dashboard/railway.json` | Generate a public domain. |
+
+Variables for `api` **and** `worker` (use Railway shared variables):
+
+```
+APP_ENV=production
+DATABASE_URL=postgresql://solo_app.<ref>:<password>@aws-0-<region>.pooler.supabase.com:5432/postgres
+MIGRATION_DATABASE_URL=postgresql://postgres.<ref>:<password>@aws-0-<region>.pooler.supabase.com:5432/postgres
+AUTH_JWT_SECRET=... or AUTH_JWKS_URL=...
+AUTH_JWT_ISSUER=https://<ref>.supabase.co/auth/v1
+OWNER_USER_ID=<your Supabase user id>
+SUPABASE_URL=https://<ref>.supabase.co
+SUPABASE_SERVICE_ROLE_KEY=...
+STORAGE_BACKEND=supabase
+PUBLIC_BASE_URL=https://<api-service>.up.railway.app
+STRIPE_SECRET_KEY=sk_test_...        # keep TEST until the production dry run passes
+STRIPE_WEBHOOK_SECRET=whsec_...      # from the Stripe webhook endpoint below
+EMAIL_PROVIDER=resend
+RESEND_API_KEY=...
+EMAIL_FROM=Your Shop <orders@yourdomain.com>
+AGENT_EXECUTION_ENABLED=true          # when you want the worker to run agents
+EXTERNAL_ACTIONS_ENABLED=false        # turn on after preflight passes
+```
+
+Variables for `dashboard`:
+
+```
+API_BASE_URL=https://<api-service>.up.railway.app
+SUPABASE_URL=https://<ref>.supabase.co
+SUPABASE_ANON_KEY=...                 # public anon key only, never service_role
+```
+
+Stripe Dashboard → Developers → Webhooks → **Add endpoint**:
+`https://<api-service>.up.railway.app/webhooks/stripe`, events
+`checkout.session.completed`, `checkout.session.async_payment_succeeded`,
+`charge.updated`, `charge.refunded`. Copy its signing
+secret into `STRIPE_WEBHOOK_SECRET`.
+
+Go-live checklist:
+
+1. Deploy. Run `deploy/supabase_setup.sql`. Redeploy `api` and `worker`.
+2. Railway `api` service → open a shell (or `railway run` locally) and run
+   `python -m app.cli.preflight`. It is read-only and must print
+   `All required checks passed.` (it checks config, migrations, that the DB
+   role cannot bypass RLS, the Stripe key, the private bucket, the Resend
+   domain and the public URL).
+3. Set `EXTERNAL_ACTIONS_ENABLED=true`, redeploy, sign in to the dashboard
+   with your Supabase email and password.
+4. Production dry run with the **test** key: publish, buy with 4242, receive
+   the real email, download, refund.
+5. Switch to live: create the live webhook endpoint, set the `sk_live_`/
+   `rk_live_` key and its `whsec_`, set `STRIPE_LIVE_MODE_ENABLED=true`,
+   redeploy, run preflight again (it prints `LIVE mode`). Listings published
+   in test mode must be published again in live mode (Stripe test and live
+   objects are separate).
+
 ## Running locally with Docker
 
 ```bash
 cp .env.example .env          # set POSTGRES_PASSWORD, AUTH_JWT_SECRET, OWNER_USER_ID
-docker compose up --build     # API on http://localhost:8000, migrations run automatically
+docker compose up --build     # API :8000, dashboard :8501, worker; migrations run automatically
 ```
 
 ---
@@ -299,7 +493,7 @@ from scratch using the real migrations.
 
 ---
 
-## API (Milestones 1–9, main endpoints)
+## API (Milestones 1–10, main endpoints)
 
 | Method | Path | Auth | Purpose |
 |---|---|---|---|
@@ -334,26 +528,39 @@ from scratch using the real migrations.
 | GET | `/api/v1/businesses/{business_id}/finance/report?month=YYYY-MM` | owner | Deterministic P&L, margins, estimated AI spend and alerts |
 | GET | `/api/v1/businesses/{business_id}/finance/export.csv?month=YYYY-MM` | owner | Accounting CSV of actual ledger entries only |
 | GET | `/api/v1/portfolio/finance/report?month=YYYY-MM` | owner | Portfolio-wide finance report with per-business breakdown |
+| POST | `/api/v1/businesses/{business_id}/storefront/listings/propose` | owner | Propose a listing (creates a `publish_listing` approval) |
+| GET | `/api/v1/businesses/{business_id}/storefront/listings` | owner | Listings with public URLs and Stripe ids |
+| POST | `/api/v1/businesses/{business_id}/storefront/listings/{listing_id}/unpublish` | owner | Propose unpublishing (approval) |
+| GET | `/api/v1/businesses/{business_id}/storefront/orders` | owner | Orders, fees, refunds, delivery state |
+| POST | `/api/v1/businesses/{business_id}/storefront/orders/{order_id}/deliver` | owner | Deliver now / resend the download link (revokes older links) |
+| GET | `/store/{slug}`, `/store/{slug}/image` | public | Live product page and preview image |
+| POST | `/store/{slug}/checkout` | public | Creates a Stripe Checkout Session (blocked by stop/pause/locks) |
+| POST | `/webhooks/stripe` | Stripe signature | Orders, fees and refunds from verified events only |
+| GET | `/d/{token}`, `/d/{token}/{deliverable_id}` | download token | Buyer download page; redirects to a short-lived signed URL |
 
 ---
 
 ## Known limitations and security notes
 
-* **Token verification uses a shared HS256 secret.** This matches Supabase's
-  legacy JWT secret and works fully offline. Supabase projects that use
-  asymmetric signing keys (JWKS) will need JWKS verification, planned for the
-  Supabase integration milestone.
+* **Token verification** uses either Supabase's legacy HS256 secret
+  (`AUTH_JWT_SECRET`) or the project's JWKS (`AUTH_JWKS_URL`).
 * **Single owner.** Owner identity is one configured UUID. Multi-user roles
   are out of scope.
 * **Database role for production RLS.** PostgreSQL RLS is enabled and forced
   on all business tables and `audit_logs`, and verified under a non-superuser
-  `NOBYPASSRLS` role in tests. In production, the API should connect with a
-  non-superuser role that cannot alter triggers or bypass RLS.
+  `NOBYPASSRLS` role in tests (including the full buyer flow under the exact
+  grants in `deploy/supabase_setup.sql`). In production the API and worker
+  connect as `solo_app`; only migrations use `MIGRATION_DATABASE_URL`, and
+  `python -m app.cli.preflight` fails if the app role can bypass RLS.
 * **The dev token helper** can only run with `APP_ENV=development`, and only
   creates tokens signed with your own local secret. Owner tokens in
   production come from Supabase Auth.
-* **No rate limiting or CORS configuration** yet. The API is not intended to
-  be exposed publicly until the authentication milestone.
+* **No rate limiting or CORS configuration** yet. The public surface is the
+  storefront, checkout, Stripe webhook and token-protected download routes;
+  owner routes all require the owner JWT. Put Cloudflare (or similar) in front
+  if you expect abusive traffic.
+* **One storefront currency per listing**; Stripe Tax and discount codes are
+  not configured.
 * **Migrations run when the container starts.** This is fine for a single
   instance. With multiple replicas, run migrations as a separate release step.
 * **Dependencies use version ranges.** Pin exact versions (for example with

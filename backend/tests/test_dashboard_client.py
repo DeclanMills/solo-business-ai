@@ -42,6 +42,34 @@ def test_dashboard_app_compiles_cleanly():
     py_compile.compile(str(DASHBOARD_DIR / "app.py"), doraise=True)
     py_compile.compile(str(DASHBOARD_DIR / "api_client.py"), doraise=True)
     py_compile.compile(str(DASHBOARD_DIR / "command_centre.py"), doraise=True)
+    py_compile.compile(str(DASHBOARD_DIR / "storefront_page.py"), doraise=True)
+
+
+def test_dashboard_dockerfile_copies_every_module():
+    dockerfile = (DASHBOARD_DIR / "Dockerfile").read_text()
+    for module in DASHBOARD_DIR.glob("*.py"):
+        assert module.name in dockerfile, f"dashboard/Dockerfile does not COPY {module.name}"
+
+
+def test_supabase_sign_in_returns_access_token_and_reports_errors():
+    from api_client import supabase_sign_in
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        assert request.url.path == "/auth/v1/token"
+        assert request.url.params["grant_type"] == "password"
+        assert request.headers["apikey"] == "anon-key"
+        body = request.read()
+        if b"wrong" in body:
+            return httpx.Response(400, json={"error_description": "Invalid login credentials"})
+        return httpx.Response(200, json={"access_token": "jwt-abc", "token_type": "bearer"})
+
+    transport = httpx.MockTransport(handler)
+    session = supabase_sign_in("https://proj.supabase.co", "anon-key", "me@example.com", "pw",
+                               transport=transport)
+    assert session["access_token"] == "jwt-abc"
+    with pytest.raises(ApiClientError, match="Invalid login credentials"):
+        supabase_sign_in("https://proj.supabase.co", "anon-key", "me@example.com", "wrong",
+                         transport=transport)
 
 
 def test_dashboard_client_full_owner_workflow(client):

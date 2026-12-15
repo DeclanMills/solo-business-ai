@@ -12,8 +12,12 @@ Execution gates (checked in order on every execution attempt)
 4. **Per-business pause / archive**: If the owning business is ``paused`` or
    ``archived``, block execution and write ``approval.execution_blocked``.
 5. **External-action capability lock**: Checked via
-   ``emergency_stop.assert_external_action_allowed``. Remains locked off until
-   a later milestone enables external actions.
+   ``emergency_stop.assert_external_action_allowed``. Unlockable from
+   Milestone 10 only when payments/delivery are fully configured.
+6. **Execution**: the registered executor for the action type (e.g.
+   ``publish_listing``) runs once. If it raises, the transaction is rolled back,
+   the approval is marked ``failed`` and can be retried safely: every external
+   write uses an idempotency key derived from the approval id.
 """
 
 from collections.abc import Callable
@@ -41,6 +45,10 @@ class ApprovalNotFoundError(LookupError):
 
 
 class ApprovalStateError(ValueError):
+    pass
+
+
+class ApprovalExecutionFailedError(RuntimeError):
     pass
 
 
@@ -330,12 +338,42 @@ def execute_approval(
             raise ApprovalExecutionBlockedError("external_actions_disabled", msg) from exc
 
         # 6. Execute once and record atomically
+        if executor is None:
+            from app.storefront.listings import EXECUTORS
+
+            registered = EXECUTORS.get(approval.action_type)
+            if registered is not None:
+                executor = lambda a: registered(session, settings, a)  # noqa: E731
+        try:
+            result = (
+                executor(approval)
+                if executor is not None
+                else {"executed": True, "action_type": approval.action_type}
+            )
+        except Exception as exc:  # noqa: BLE001 - recorded, then surfaced to the caller
+            session.rollback()
+            message = f"{exc.__class__.__name__}: {exc}"[:1000]
+            with owner_portfolio_scope(session, owner=owner):
+                failed = session.execute(
+                    select(Approval).where(Approval.id == approval_id)
+                ).scalar_one()
+                failed.execution_status = "failed"
+                failed.execution_result = {"error": message}
+                session.add(
+                    AuditLog(
+                        business_id=failed.business_id,
+                        actor_type="owner",
+                        actor_id=owner.user_id,
+                        event_type="approval.execution_failed",
+                        target_type="approval",
+                        target_id=str(failed.id),
+                        details={"action_type": failed.action_type, "error": message},
+                        created_at=datetime.now(timezone.utc),
+                    )
+                )
+                session.commit()
+            raise ApprovalExecutionFailedError(message) from None
         now = datetime.now(timezone.utc)
-        result = (
-            executor(approval)
-            if executor is not None
-            else {"executed": True, "action_type": approval.action_type}
-        )
         approval.execution_status = "executed"
         approval.executed_at = now
         approval.execution_result = result

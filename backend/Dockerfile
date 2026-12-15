@@ -15,7 +15,11 @@ COPY alembic.ini .
 COPY app ./app
 
 # Run as an unprivileged user.
-RUN useradd --create-home --uid 10001 appuser
+# Local-storage mode (docker compose) shares this directory between the API and
+# worker through a named volume; on Railway STORAGE_BACKEND=supabase is used.
+RUN useradd --create-home --uid 10001 appuser \
+    && mkdir -p /app/deliverables_storage \
+    && chown appuser:appuser /app/deliverables_storage
 USER appuser
 
 EXPOSE 8000

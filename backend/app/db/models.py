@@ -42,7 +42,10 @@ TASK_STATUSES = (
 APPROVAL_STATUSES = ("pending", "approved", "rejected", "expired")
 APPROVAL_EXECUTION_STATUSES = ("not_executed", "executed", "blocked", "failed")
 FINANCIAL_ENTRY_TYPES = ("revenue", "expense")
-FINANCIAL_ENTRY_SOURCES = ("manual", "import")
+FINANCIAL_ENTRY_SOURCES = ("manual", "import", "stripe")
+LISTING_STATUSES = ("live", "unpublished")
+ORDER_STATUSES = ("paid", "partially_refunded", "refunded")
+DELIVERY_STATUSES = ("pending", "sent", "failed", "revoked")
 AGENT_ROLES = ("portfolio_manager", "research", "product", "marketing", "finance", "growth")
 MEMORY_CATEGORIES = (
     "research_finding",
@@ -246,7 +249,7 @@ class FinancialEntry(Base):
         ),
         sa.CheckConstraint("length(currency) = 3", name="ck_financial_entries_currency_len"),
         sa.CheckConstraint(
-            "source IN ('manual', 'import')", name="ck_financial_entries_source"
+            "source IN ('manual', 'import', 'stripe')", name="ck_financial_entries_source"
         ),
     )
 
@@ -264,6 +267,9 @@ class FinancialEntry(Base):
         sa.DateTime(timezone=True), nullable=False, index=True
     )
     source: Mapped[str] = mapped_column(sa.String(32), nullable=False, default="manual")
+    # Unique reference for automatically booked entries (e.g. "stripe:revenue:<session>")
+    # so a replayed webhook can never book the same money twice.
+    external_ref: Mapped[str | None] = mapped_column(sa.String(255), unique=True)
     created_at: Mapped[datetime] = mapped_column(
         sa.DateTime(timezone=True), nullable=False, server_default=sa.func.now()
     )
@@ -470,6 +476,186 @@ class AuditLog(Base):
     target_type: Mapped[str | None] = mapped_column(sa.String(100))
     target_id: Mapped[str | None] = mapped_column(sa.String(255))
     details: Mapped[dict[str, Any]] = mapped_column(JSONType, nullable=False, default=dict)
+    created_at: Mapped[datetime] = mapped_column(
+        sa.DateTime(timezone=True), nullable=False, server_default=sa.func.now(), index=True
+    )
+
+
+# --- Milestone 10: storefront, orders and automatic delivery ----------------
+
+
+class StorefrontListing(Base):
+    """A product published for sale (created only by an executed publish approval)."""
+
+    __tablename__ = "storefront_listings"
+    __table_args__ = (
+        sa.CheckConstraint("status IN ('live', 'unpublished')", name="ck_storefront_listings_status"),
+        sa.CheckConstraint("price > 0", name="ck_storefront_listings_price"),
+        sa.CheckConstraint("length(currency) = 3", name="ck_storefront_listings_currency_len"),
+        sa.UniqueConstraint("id", "business_id", name="uq_storefront_listings_id_business"),
+    )
+
+    id: Mapped[uuid.UUID] = mapped_column(sa.Uuid, primary_key=True, default=uuid.uuid4)
+    business_id: Mapped[uuid.UUID] = mapped_column(
+        sa.Uuid, sa.ForeignKey("businesses.id", ondelete="RESTRICT"), nullable=False, index=True
+    )
+    product_id: Mapped[uuid.UUID | None] = mapped_column(sa.Uuid, index=True)
+    approval_id: Mapped[uuid.UUID] = mapped_column(sa.Uuid, nullable=False, unique=True)
+    slug: Mapped[str] = mapped_column(sa.String(120), nullable=False, unique=True)
+    title: Mapped[str] = mapped_column(sa.String(200), nullable=False)
+    headline: Mapped[str | None] = mapped_column(sa.String(300))
+    description: Mapped[str] = mapped_column(sa.Text, nullable=False, default="")
+    bullet_points: Mapped[list[Any]] = mapped_column(JSONType, nullable=False, default=list)
+    price: Mapped[Decimal] = mapped_column(FixedDecimal(14, 2), nullable=False)
+    currency: Mapped[str] = mapped_column(sa.String(3), nullable=False)
+    deliverable_ids: Mapped[list[Any]] = mapped_column(JSONType, nullable=False, default=list)
+    image_deliverable_id: Mapped[uuid.UUID | None] = mapped_column(sa.Uuid)
+    stripe_product_id: Mapped[str] = mapped_column(sa.String(255), nullable=False)
+    stripe_price_id: Mapped[str] = mapped_column(sa.String(255), nullable=False)
+    status: Mapped[str] = mapped_column(sa.String(32), nullable=False, default="live", index=True)
+    published_at: Mapped[datetime] = mapped_column(sa.DateTime(timezone=True), nullable=False)
+    unpublished_at: Mapped[datetime | None] = mapped_column(sa.DateTime(timezone=True))
+    created_at: Mapped[datetime] = mapped_column(
+        sa.DateTime(timezone=True), nullable=False, server_default=sa.func.now()
+    )
+
+
+class StorefrontRoute(Base):
+    """Public slug -> business lookup so anonymous storefront pages can enter
+    the right business scope. Holds no private data."""
+
+    __tablename__ = "storefront_routes"
+
+    slug: Mapped[str] = mapped_column(sa.String(120), primary_key=True)
+    business_id: Mapped[uuid.UUID] = mapped_column(
+        sa.Uuid, sa.ForeignKey("businesses.id", ondelete="RESTRICT"), nullable=False, index=True
+    )
+    listing_id: Mapped[uuid.UUID] = mapped_column(sa.Uuid, nullable=False)
+
+
+class Order(Base):
+    """A paid Stripe Checkout purchase (created only from a verified webhook)."""
+
+    __tablename__ = "orders"
+    __table_args__ = (
+        sa.ForeignKeyConstraint(
+            ["listing_id", "business_id"],
+            ["storefront_listings.id", "storefront_listings.business_id"],
+            name="fk_orders_listing_same_business",
+            ondelete="RESTRICT",
+        ),
+        sa.CheckConstraint(
+            "status IN ('paid', 'partially_refunded', 'refunded')", name="ck_orders_status"
+        ),
+        sa.CheckConstraint(
+            "delivery_status IN ('pending', 'sent', 'failed', 'revoked')",
+            name="ck_orders_delivery_status",
+        ),
+        sa.CheckConstraint("amount_total >= 0", name="ck_orders_amount_total"),
+        sa.CheckConstraint("amount_refunded >= 0", name="ck_orders_amount_refunded"),
+        sa.UniqueConstraint("id", "business_id", name="uq_orders_id_business"),
+    )
+
+    id: Mapped[uuid.UUID] = mapped_column(sa.Uuid, primary_key=True, default=uuid.uuid4)
+    business_id: Mapped[uuid.UUID] = mapped_column(
+        sa.Uuid, sa.ForeignKey("businesses.id", ondelete="RESTRICT"), nullable=False, index=True
+    )
+    listing_id: Mapped[uuid.UUID] = mapped_column(sa.Uuid, nullable=False, index=True)
+    product_id: Mapped[uuid.UUID | None] = mapped_column(sa.Uuid)
+    stripe_checkout_session_id: Mapped[str] = mapped_column(
+        sa.String(255), nullable=False, unique=True
+    )
+    stripe_payment_intent_id: Mapped[str | None] = mapped_column(sa.String(255), index=True)
+    stripe_charge_id: Mapped[str | None] = mapped_column(sa.String(255), index=True)
+    customer_email: Mapped[str | None] = mapped_column(sa.String(320))
+    amount_total: Mapped[Decimal] = mapped_column(FixedDecimal(14, 2), nullable=False)
+    amount_refunded: Mapped[Decimal] = mapped_column(
+        FixedDecimal(14, 2), nullable=False, default=Decimal("0")
+    )
+    currency: Mapped[str] = mapped_column(sa.String(3), nullable=False)
+    fee_amount: Mapped[Decimal | None] = mapped_column(FixedDecimal(14, 2))
+    fee_currency: Mapped[str | None] = mapped_column(sa.String(3))
+    status: Mapped[str] = mapped_column(sa.String(32), nullable=False, default="paid", index=True)
+    delivery_status: Mapped[str] = mapped_column(
+        sa.String(32), nullable=False, default="pending", index=True
+    )
+    delivery_error: Mapped[str | None] = mapped_column(sa.Text)
+    delivered_at: Mapped[datetime | None] = mapped_column(sa.DateTime(timezone=True))
+    paid_at: Mapped[datetime] = mapped_column(sa.DateTime(timezone=True), nullable=False)
+    created_at: Mapped[datetime] = mapped_column(
+        sa.DateTime(timezone=True), nullable=False, server_default=sa.func.now(), index=True
+    )
+
+
+class DownloadGrant(Base):
+    """Expiring, use-limited access to an order's files. Only a hash of the
+    secret token is stored."""
+
+    __tablename__ = "download_grants"
+    __table_args__ = (
+        sa.ForeignKeyConstraint(
+            ["order_id", "business_id"],
+            ["orders.id", "orders.business_id"],
+            name="fk_download_grants_order_same_business",
+            ondelete="RESTRICT",
+        ),
+        sa.CheckConstraint("download_count >= 0", name="ck_download_grants_count"),
+        sa.CheckConstraint("max_downloads >= 1", name="ck_download_grants_max"),
+    )
+
+    id: Mapped[uuid.UUID] = mapped_column(sa.Uuid, primary_key=True, default=uuid.uuid4)
+    business_id: Mapped[uuid.UUID] = mapped_column(
+        sa.Uuid, sa.ForeignKey("businesses.id", ondelete="RESTRICT"), nullable=False, index=True
+    )
+    order_id: Mapped[uuid.UUID] = mapped_column(sa.Uuid, nullable=False, index=True)
+    token_sha256: Mapped[str] = mapped_column(sa.String(64), nullable=False)
+    expires_at: Mapped[datetime] = mapped_column(sa.DateTime(timezone=True), nullable=False)
+    max_downloads: Mapped[int] = mapped_column(sa.Integer, nullable=False)
+    download_count: Mapped[int] = mapped_column(sa.Integer, nullable=False, default=0)
+    last_download_at: Mapped[datetime | None] = mapped_column(sa.DateTime(timezone=True))
+    revoked_at: Mapped[datetime | None] = mapped_column(sa.DateTime(timezone=True))
+    created_at: Mapped[datetime] = mapped_column(
+        sa.DateTime(timezone=True), nullable=False, server_default=sa.func.now()
+    )
+
+
+class StripeEvent(Base):
+    """Processed Stripe webhook events (dedupe: each event id is applied once)."""
+
+    __tablename__ = "stripe_events"
+
+    id: Mapped[uuid.UUID] = mapped_column(sa.Uuid, primary_key=True, default=uuid.uuid4)
+    business_id: Mapped[uuid.UUID] = mapped_column(
+        sa.Uuid, sa.ForeignKey("businesses.id", ondelete="RESTRICT"), nullable=False, index=True
+    )
+    event_id: Mapped[str] = mapped_column(sa.String(255), nullable=False, unique=True)
+    event_type: Mapped[str] = mapped_column(sa.String(100), nullable=False)
+    livemode: Mapped[bool] = mapped_column(sa.Boolean, nullable=False, default=False)
+    outcome: Mapped[str] = mapped_column(sa.String(100), nullable=False)
+    processed_at: Mapped[datetime] = mapped_column(sa.DateTime(timezone=True), nullable=False)
+
+
+class ExternalAction(Base):
+    """Every outbound write to an external service, keyed by its idempotency key."""
+
+    __tablename__ = "external_actions"
+    __table_args__ = (
+        sa.CheckConstraint(
+            "status IN ('succeeded', 'failed')", name="ck_external_actions_status"
+        ),
+    )
+
+    id: Mapped[uuid.UUID] = mapped_column(sa.Uuid, primary_key=True, default=uuid.uuid4)
+    business_id: Mapped[uuid.UUID] = mapped_column(
+        sa.Uuid, sa.ForeignKey("businesses.id", ondelete="RESTRICT"), nullable=False, index=True
+    )
+    approval_id: Mapped[uuid.UUID | None] = mapped_column(sa.Uuid, index=True)
+    provider: Mapped[str] = mapped_column(sa.String(32), nullable=False)
+    operation: Mapped[str] = mapped_column(sa.String(100), nullable=False)
+    idempotency_key: Mapped[str] = mapped_column(sa.String(255), nullable=False, index=True)
+    status: Mapped[str] = mapped_column(sa.String(32), nullable=False)
+    external_id: Mapped[str | None] = mapped_column(sa.String(255))
+    error: Mapped[str | None] = mapped_column(sa.Text)
     created_at: Mapped[datetime] = mapped_column(
         sa.DateTime(timezone=True), nullable=False, server_default=sa.func.now(), index=True
     )

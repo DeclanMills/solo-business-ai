@@ -63,7 +63,9 @@ def record_memory(
             )
         )
         session.commit()
-        session.refresh(entry)
+        # Re-enter the scope: it is transaction-local and ends at commit (RLS).
+        with business_scope(session, business_id):
+            session.refresh(entry)
     return entry
 
 

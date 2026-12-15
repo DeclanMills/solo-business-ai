@@ -297,7 +297,19 @@ class MarketingAssetsGenerator:
                 file_name=f"{slug}_listing.md",
                 mime_type=MARKDOWN_MIME,
                 content_bytes=listing_bytes,
-                metadata={**meta, "promo_copy": json.loads(json.dumps(data["promo_copy"]))},
+                metadata={
+                    **meta,
+                    "promo_copy": json.loads(json.dumps(data["promo_copy"])),
+                    # Structured copy reused when the platform proposes a storefront listing.
+                    "listing": {
+                        "title": data["listing_title"],
+                        "headline": data["headline"],
+                        "subheadline": data["subheadline"],
+                        "short_description": data["short_description"],
+                        "long_description": data["long_description"],
+                        "bullet_points": list(data["bullet_points"]),
+                    },
+                },
             ),
             GeneratedFile(
                 variant="preview_image",

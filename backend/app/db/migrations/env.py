@@ -2,8 +2,13 @@
 
 The database URL comes from (in order):
   1. ``config.attributes["database_url"]`` when called from app.db.migrate
-  2. the application Settings (DATABASE_URL env var / .env)
+  2. ``MIGRATION_DATABASE_URL`` env var: a privileged (table-owner) connection
+     used only for schema changes. In production the app itself connects as a
+     NOBYPASSRLS role that cannot run DDL (see deploy/supabase_setup.sql).
+  3. the application Settings (DATABASE_URL env var / .env)
 """
+
+import os
 
 from logging.config import fileConfig
 
@@ -24,6 +29,12 @@ def _database_url() -> str:
     url = config.attributes.get("database_url")
     if url:
         return url
+    migration_url = os.environ.get("MIGRATION_DATABASE_URL", "").strip()
+    if migration_url:
+        for prefix in ("postgres://", "postgresql://"):
+            if migration_url.startswith(prefix):
+                migration_url = "postgresql+psycopg://" + migration_url[len(prefix):]
+        return migration_url
     from app.config import Settings
 
     return Settings().database_url
