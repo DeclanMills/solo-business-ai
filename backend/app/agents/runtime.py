@@ -1,0 +1,524 @@
+"""Bounded agent task worker and turn-by-turn safety runtime.
+
+Safety guarantees
+-----------------
+* **Emergency stop checked on claim AND before every turn** via fresh DB reads.
+* **Per-business pause/archive checked on claim AND before every turn**.
+* **Hard limits enforced**:
+  - ``cost_limit_usd`` (exact ``Decimal``; halts immediately if exceeded)
+  - ``max_turns``
+  - ``timeout_seconds``
+  - ``retry_limit`` (only transient execution errors retry; safety halts never retry)
+* **Strict financial separation**: every turn records an ``AIUsageCost`` row
+  (estimated USD, 6-decimal fixed precision) and NEVER writes to ``financial_entries``.
+* **No direct external actions**: if a turn proposes an external action, the
+  runtime creates a ``pending`` ``Approval`` row and halts in ``awaiting_approval``.
+"""
+
+from collections.abc import Callable
+from datetime import datetime, timezone
+from decimal import Decimal
+import time
+from uuid import UUID
+
+from sqlalchemy import select
+from sqlalchemy.orm import Session
+
+from app.agents.models import (
+    AgentModelClient,
+    AgentRole,
+    TurnRequest,
+    resolve_model_for_role,
+)
+from app.agents.tracing import TraceRecorder, create_default_tracer
+from app.auth.owner import Owner
+from app.config import Settings
+from app.db.models import AIUsageCost, AgentRun, Approval, AuditLog, Business, Task
+from app.db.scope import business_scope, owner_portfolio_scope
+from app.services import emergency_stop
+from app.services.emergency_stop import EmergencyStopActiveError
+
+AI_COST_QUANTUM = Decimal("0.000001")
+
+
+class TaskNotClaimableError(ValueError):
+    pass
+
+
+def _q_cost(value: Decimal) -> Decimal:
+    return value.quantize(AI_COST_QUANTUM)
+
+
+def _fresh_business_status(session: Session, business_id: UUID) -> str | None:
+    return session.execute(
+        select(Business.status)
+        .where(Business.id == business_id)
+        .execution_options(populate_existing=True)
+    ).scalar_one_or_none()
+
+
+def claim_next_task(
+    session: Session,
+    settings: Settings,
+    *,
+    owner: Owner,
+    business_id: UUID | None = None,
+) -> Task | None:
+    """Claim the oldest queued task from an active (non-paused, non-archived) business.
+
+    Raises ``EmergencyStopActiveError`` or ``CapabilityDisabledError`` if task
+    claiming is not permitted right now.
+    """
+    emergency_stop.assert_can_claim_task(session, settings)
+
+    now = datetime.now(timezone.utc)
+    with owner_portfolio_scope(session, owner=owner):
+        stmt = (
+            select(Task)
+            .join(Business, Business.id == Task.business_id)
+            .where(
+                Task.status == "queued",
+                Business.status.notin_(("paused", "archived")),
+            )
+            .order_by(Task.created_at.asc())
+        )
+        if business_id is not None:
+            stmt = stmt.where(Task.business_id == business_id)
+
+        task = session.execute(stmt.limit(1)).scalar_one_or_none()
+        if task is None:
+            return None
+
+        task.status = "claimed"
+        task.updated_at = now
+        session.add(
+            AuditLog(
+                business_id=task.business_id,
+                actor_type="agent",
+                actor_id=task.assigned_agent or "worker",
+                event_type="task.claimed",
+                target_type="task",
+                target_id=str(task.id),
+                details={"task_type": task.task_type, "title": task.title},
+                created_at=now,
+            )
+        )
+        session.commit()
+        return task
+
+
+def execute_task(
+    session: Session,
+    settings: Settings,
+    *,
+    business_id: UUID,
+    task_id: UUID,
+    agent_role: AgentRole,
+    model_client: AgentModelClient,
+    model_override: str | None = None,
+    tracer: TraceRecorder | None = None,
+    clock: Callable[[], float] = time.monotonic,
+) -> AgentRun:
+    """Execute one task with turn-by-turn emergency-stop, pause, cost, turn, timeout, and retry guards."""
+    emergency_stop.assert_can_claim_task(session, settings)
+    model_name = model_override or resolve_model_for_role(settings, agent_role)
+    active_tracer = tracer or create_default_tracer(settings)
+
+    started_mono = clock()
+    now = datetime.now(timezone.utc)
+
+    with business_scope(session, business_id) as scoped:
+        biz_status = _fresh_business_status(session, business_id)
+        if biz_status is None:
+            raise TaskNotClaimableError("Business not found.")
+        if biz_status in ("paused", "archived"):
+            raise TaskNotClaimableError(
+                f"Cannot execute task while business is {biz_status}."
+            )
+
+        task = scoped.get(Task, task_id)
+        if task is None:
+            raise TaskNotClaimableError("Task not found in this business.")
+        if task.status not in ("queued", "claimed"):
+            raise TaskNotClaimableError(
+                f"Task must be queued or claimed to execute (current status: '{task.status}')."
+            )
+
+        cost_limit = (
+            task.cost_limit_usd
+            if task.cost_limit_usd is not None
+            else settings.default_task_cost_limit_usd
+        )
+        max_turns = task.max_turns or settings.default_task_max_turns
+        timeout_seconds = task.timeout_seconds or settings.default_task_timeout_seconds
+
+        run = AgentRun(
+            business_id=business_id,
+            task_id=task.id,
+            agent_role=agent_role,
+            provider=model_client.provider,
+            model=model_name,
+            status="running",
+            turns_used=0,
+            total_input_tokens=0,
+            total_output_tokens=0,
+            total_estimated_cost_usd=Decimal("0.000000"),
+            started_at=now,
+        )
+        scoped.add(run)
+        task.status = "running"
+        task.assigned_agent = agent_role
+        task.updated_at = now
+        session.flush()
+
+        trace_id = active_tracer.start_trace(
+            business_id=business_id, task_id=task.id, run_id=run.id, agent_role=agent_role
+        )
+        run.trace_id = trace_id
+        scoped.add(
+            AuditLog(
+                business_id=business_id,
+                actor_type="agent",
+                actor_id=f"agent:{agent_role}",
+                event_type="agent_run.started",
+                target_type="agent_run",
+                target_id=str(run.id),
+                details={
+                    "task_id": str(task.id),
+                    "model": model_name,
+                    "cost_limit_usd": str(cost_limit),
+                    "max_turns": max_turns,
+                    "timeout_seconds": timeout_seconds,
+                    "trace_id": trace_id,
+                },
+                created_at=now,
+            )
+        )
+        session.commit()
+
+    # Turn-by-turn execution loop (re-entering business_scope per commit so RLS stays clean)
+    previous_summary: str | None = None
+    turn_number = 0
+
+    while True:
+        turn_number += 1
+
+        # Checkpoint 1: Global emergency stop (fresh DB read)
+        try:
+            emergency_stop.assert_agent_checkpoint(session, settings)
+        except EmergencyStopActiveError as exc:
+            return _finish_run(
+                session,
+                business_id=business_id,
+                run_id=run.id,
+                task_id=task_id,
+                agent_role=agent_role,
+                run_status="halted_emergency_stop",
+                task_status="failed",
+                event_type="agent_run.halted",
+                error_message=str(exc),
+                tracer=active_tracer,
+                trace_id=trace_id,
+            )
+
+        # Checkpoint 2: Per-business pause / archive (fresh DB read)
+        with business_scope(session, business_id):
+            biz_status = _fresh_business_status(session, business_id)
+        if biz_status in ("paused", "archived"):
+            return _finish_run(
+                session,
+                business_id=business_id,
+                run_id=run.id,
+                task_id=task_id,
+                agent_role=agent_role,
+                run_status="halted_business_paused",
+                task_status="failed",
+                event_type="agent_run.halted",
+                error_message=f"Halted mid-run because business is {biz_status}.",
+                tracer=active_tracer,
+                trace_id=trace_id,
+            )
+
+        # Checkpoint 3: Timeout
+        if (clock() - started_mono) >= timeout_seconds:
+            return _finish_run(
+                session,
+                business_id=business_id,
+                run_id=run.id,
+                task_id=task_id,
+                agent_role=agent_role,
+                run_status="failed_timeout",
+                task_status="failed",
+                event_type="agent_run.failed",
+                error_message=f"Task exceeded timeout limit of {timeout_seconds}s.",
+                tracer=active_tracer,
+                trace_id=trace_id,
+            )
+
+        # Checkpoint 4: Max turns
+        if turn_number > max_turns:
+            return _finish_run(
+                session,
+                business_id=business_id,
+                run_id=run.id,
+                task_id=task_id,
+                agent_role=agent_role,
+                run_status="failed_max_turns",
+                task_status="failed",
+                event_type="agent_run.failed",
+                error_message=f"Task exceeded max turns limit ({max_turns}).",
+                tracer=active_tracer,
+                trace_id=trace_id,
+            )
+
+        # Execute turn via pluggable model client
+        try:
+            turn_result = model_client.run_turn(
+                TurnRequest(
+                    business_id=business_id,
+                    task_id=task_id,
+                    agent_role=agent_role,
+                    model=model_name,
+                    turn_number=turn_number,
+                    task_title=task.title,
+                    task_description=task.description,
+                    previous_summary=previous_summary,
+                )
+            )
+        except Exception as exc:
+            return _handle_transient_error(
+                session,
+                business_id=business_id,
+                run_id=run.id,
+                task_id=task_id,
+                agent_role=agent_role,
+                error_message=str(exc),
+                tracer=active_tracer,
+                trace_id=trace_id,
+            )
+
+        turn_cost = _q_cost(turn_result.estimated_cost_usd)
+        active_tracer.record_turn(
+            trace_id=trace_id,
+            turn_number=turn_number,
+            provider=turn_result.provider,
+            model=turn_result.model,
+            input_tokens=turn_result.input_tokens,
+            output_tokens=turn_result.output_tokens,
+            estimated_cost_usd=turn_cost,
+        )
+
+        # Record estimated AI usage cost strictly in ai_usage_costs (never financial_entries)
+        turn_now = datetime.now(timezone.utc)
+        with business_scope(session, business_id) as scoped:
+            run_row = scoped.get(AgentRun, run.id)
+            assert run_row is not None
+            run_row.turns_used += 1
+            run_row.total_input_tokens += turn_result.input_tokens
+            run_row.total_output_tokens += turn_result.output_tokens
+            run_row.total_estimated_cost_usd = _q_cost(
+                run_row.total_estimated_cost_usd + turn_cost
+            )
+            run_row.output_summary = turn_result.output_text
+            scoped.add(
+                AIUsageCost(
+                    business_id=business_id,
+                    task_id=task_id,
+                    provider=turn_result.provider,
+                    model=turn_result.model,
+                    input_tokens=turn_result.input_tokens,
+                    output_tokens=turn_result.output_tokens,
+                    estimated_cost_usd=turn_cost,
+                    trace_id=trace_id,
+                    recorded_at=turn_now,
+                )
+            )
+            accumulated_cost = run_row.total_estimated_cost_usd
+            session.commit()
+
+        previous_summary = turn_result.output_text
+
+        # Checkpoint 5: Cost limit (checked after recording turn cost)
+        if accumulated_cost > cost_limit:
+            return _finish_run(
+                session,
+                business_id=business_id,
+                run_id=run.id,
+                task_id=task_id,
+                agent_role=agent_role,
+                run_status="failed_cost_limit",
+                task_status="failed",
+                event_type="agent_run.failed",
+                error_message=(
+                    f"Estimated AI cost (${accumulated_cost}) exceeded task limit (${cost_limit})."
+                ),
+                tracer=active_tracer,
+                trace_id=trace_id,
+            )
+
+        # External action governance: NEVER execute directly; create pending approval
+        if turn_result.proposed_approval is not None:
+            proposed = turn_result.proposed_approval
+            appr_now = datetime.now(timezone.utc)
+            with business_scope(session, business_id) as scoped:
+                approval = Approval(
+                    business_id=business_id,
+                    task_id=task_id,
+                    action_type=proposed.action_type,
+                    summary=proposed.summary,
+                    payload=proposed.payload,
+                    status="pending",
+                    requested_by=f"agent:{agent_role}",
+                    idempotency_key=proposed.idempotency_key,
+                    execution_status="not_executed",
+                    created_at=appr_now,
+                )
+                scoped.add(approval)
+                session.flush()
+                scoped.add(
+                    AuditLog(
+                        business_id=business_id,
+                        actor_type="agent",
+                        actor_id=f"agent:{agent_role}",
+                        event_type="approval.requested",
+                        target_type="approval",
+                        target_id=str(approval.id),
+                        details={
+                            "action_type": proposed.action_type,
+                            "summary": proposed.summary,
+                            "task_id": str(task_id),
+                            "run_id": str(run.id),
+                        },
+                        created_at=appr_now,
+                    )
+                )
+                session.commit()
+
+            return _finish_run(
+                session,
+                business_id=business_id,
+                run_id=run.id,
+                task_id=task_id,
+                agent_role=agent_role,
+                run_status="awaiting_approval",
+                task_status="awaiting_approval",
+                event_type="agent_run.awaiting_approval",
+                error_message=None,
+                tracer=active_tracer,
+                trace_id=trace_id,
+            )
+
+        if turn_result.done:
+            return _finish_run(
+                session,
+                business_id=business_id,
+                run_id=run.id,
+                task_id=task_id,
+                agent_role=agent_role,
+                run_status="completed",
+                task_status="completed",
+                event_type="agent_run.completed",
+                error_message=None,
+                tracer=active_tracer,
+                trace_id=trace_id,
+            )
+
+
+def _finish_run(
+    session: Session,
+    *,
+    business_id: UUID,
+    run_id: UUID,
+    task_id: UUID,
+    agent_role: str,
+    run_status: str,
+    task_status: str,
+    event_type: str,
+    error_message: str | None,
+    tracer: TraceRecorder,
+    trace_id: str,
+) -> AgentRun:
+    now = datetime.now(timezone.utc)
+    with business_scope(session, business_id) as scoped:
+        run_row = scoped.get(AgentRun, run_id)
+        task_row = scoped.get(Task, task_id)
+        assert run_row is not None and task_row is not None
+        run_row.status = run_status
+        run_row.error_message = error_message
+        run_row.finished_at = now
+        task_row.status = task_status
+        task_row.updated_at = now
+        scoped.add(
+            AuditLog(
+                business_id=business_id,
+                actor_type="agent",
+                actor_id=f"agent:{agent_role}",
+                event_type=event_type,
+                target_type="agent_run",
+                target_id=str(run_row.id),
+                details={
+                    "task_id": str(task_id),
+                    "status": run_status,
+                    "turns_used": run_row.turns_used,
+                    "total_estimated_cost_usd": str(run_row.total_estimated_cost_usd),
+                    "error_message": error_message,
+                },
+                created_at=now,
+            )
+        )
+        session.commit()
+    tracer.finish_trace(trace_id=trace_id, status=run_status)
+    return run_row
+
+
+def _handle_transient_error(
+    session: Session,
+    *,
+    business_id: UUID,
+    run_id: UUID,
+    task_id: UUID,
+    agent_role: str,
+    error_message: str,
+    tracer: TraceRecorder,
+    trace_id: str,
+) -> AgentRun:
+    now = datetime.now(timezone.utc)
+    with business_scope(session, business_id) as scoped:
+        run_row = scoped.get(AgentRun, run_id)
+        task_row = scoped.get(Task, task_id)
+        assert run_row is not None and task_row is not None
+        run_row.status = "failed_error"
+        run_row.error_message = error_message
+        run_row.finished_at = now
+
+        will_retry = task_row.retry_count < task_row.retry_limit
+        if will_retry:
+            task_row.retry_count += 1
+            task_row.status = "queued"
+            event_type = "agent_run.retry_scheduled"
+        else:
+            task_row.status = "failed"
+            event_type = "agent_run.failed"
+        task_row.updated_at = now
+
+        scoped.add(
+            AuditLog(
+                business_id=business_id,
+                actor_type="agent",
+                actor_id=f"agent:{agent_role}",
+                event_type=event_type,
+                target_type="agent_run",
+                target_id=str(run_row.id),
+                details={
+                    "task_id": str(task_id),
+                    "error_message": error_message,
+                    "retry_count": task_row.retry_count,
+                    "retry_limit": task_row.retry_limit,
+                    "requeued": will_retry,
+                },
+                created_at=now,
+            )
+        )
+        session.commit()
+    tracer.finish_trace(trace_id=trace_id, status="failed_error", metadata={"requeued": will_retry})
+    return run_row

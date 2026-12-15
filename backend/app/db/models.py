@@ -43,6 +43,18 @@ APPROVAL_STATUSES = ("pending", "approved", "rejected", "expired")
 APPROVAL_EXECUTION_STATUSES = ("not_executed", "executed", "blocked", "failed")
 FINANCIAL_ENTRY_TYPES = ("revenue", "expense")
 FINANCIAL_ENTRY_SOURCES = ("manual", "import")
+AGENT_ROLES = ("portfolio_manager", "research", "product")
+AGENT_RUN_STATUSES = (
+    "running",
+    "completed",
+    "awaiting_approval",
+    "halted_emergency_stop",
+    "halted_business_paused",
+    "failed_cost_limit",
+    "failed_max_turns",
+    "failed_timeout",
+    "failed_error",
+)
 
 
 class Base(DeclarativeBase):
@@ -268,6 +280,56 @@ class AIUsageCost(Base):
     recorded_at: Mapped[datetime] = mapped_column(
         sa.DateTime(timezone=True), nullable=False, server_default=sa.func.now(), index=True
     )
+
+
+class AgentRun(Base):
+    """Execution record for one bounded agent run on a task."""
+
+    __tablename__ = "agent_runs"
+    __table_args__ = (
+        sa.ForeignKeyConstraint(
+            ["task_id", "business_id"],
+            ["tasks.id", "tasks.business_id"],
+            name="fk_agent_runs_task_same_business",
+            ondelete="RESTRICT",
+        ),
+        sa.CheckConstraint(
+            "agent_role IN ('portfolio_manager', 'research', 'product')",
+            name="ck_agent_runs_role",
+        ),
+        sa.CheckConstraint(
+            "status IN ('running', 'completed', 'awaiting_approval', "
+            "'halted_emergency_stop', 'halted_business_paused', "
+            "'failed_cost_limit', 'failed_max_turns', 'failed_timeout', 'failed_error')",
+            name="ck_agent_runs_status",
+        ),
+        sa.CheckConstraint("turns_used >= 0", name="ck_agent_runs_turns_used"),
+        sa.CheckConstraint("total_input_tokens >= 0", name="ck_agent_runs_input_tokens"),
+        sa.CheckConstraint("total_output_tokens >= 0", name="ck_agent_runs_output_tokens"),
+    )
+
+    id: Mapped[uuid.UUID] = mapped_column(sa.Uuid, primary_key=True, default=uuid.uuid4)
+    business_id: Mapped[uuid.UUID] = mapped_column(
+        sa.Uuid, sa.ForeignKey("businesses.id", ondelete="RESTRICT"), nullable=False, index=True
+    )
+    task_id: Mapped[uuid.UUID] = mapped_column(sa.Uuid, nullable=False, index=True)
+    agent_role: Mapped[str] = mapped_column(sa.String(64), nullable=False)
+    provider: Mapped[str] = mapped_column(sa.String(64), nullable=False)
+    model: Mapped[str] = mapped_column(sa.String(128), nullable=False)
+    status: Mapped[str] = mapped_column(sa.String(32), nullable=False, default="running", index=True)
+    turns_used: Mapped[int] = mapped_column(sa.Integer, nullable=False, default=0)
+    total_input_tokens: Mapped[int] = mapped_column(sa.Integer, nullable=False, default=0)
+    total_output_tokens: Mapped[int] = mapped_column(sa.Integer, nullable=False, default=0)
+    total_estimated_cost_usd: Mapped[Decimal] = mapped_column(
+        FixedDecimal(12, 6), nullable=False, default=Decimal("0.000000")
+    )
+    output_summary: Mapped[str | None] = mapped_column(sa.Text)
+    error_message: Mapped[str | None] = mapped_column(sa.Text)
+    trace_id: Mapped[str | None] = mapped_column(sa.String(255), index=True)
+    started_at: Mapped[datetime] = mapped_column(
+        sa.DateTime(timezone=True), nullable=False, server_default=sa.func.now(), index=True
+    )
+    finished_at: Mapped[datetime | None] = mapped_column(sa.DateTime(timezone=True))
 
 
 class AuditLog(Base):

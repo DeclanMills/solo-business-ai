@@ -47,10 +47,21 @@ def test_capabilities_are_off_by_default():
     assert s.external_actions_enabled is False
 
 
-@pytest.mark.parametrize("field", ["agent_execution_enabled", "external_actions_enabled"])
-def test_capabilities_cannot_be_enabled_in_milestone_1(field):
-    with pytest.raises(ValidationError, match="cannot be enabled in Milestone 1"):
-        build(app_env="development", database_url="sqlite:///./x.db", **{field: True})
+def test_agent_execution_can_be_opted_in_while_external_actions_stay_locked():
+    s = build(
+        app_env="development",
+        database_url="sqlite:///./x.db",
+        agent_execution_enabled=True,
+    )
+    assert s.agent_execution_enabled is True
+    assert s.external_actions_enabled is False
+
+    with pytest.raises(ValidationError, match="EXTERNAL_ACTIONS_ENABLED"):
+        build(
+            app_env="development",
+            database_url="sqlite:///./x.db",
+            external_actions_enabled=True,
+        )
 
 
 def test_default_task_limits_are_valid():

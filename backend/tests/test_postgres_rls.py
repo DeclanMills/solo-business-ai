@@ -18,6 +18,7 @@ from sqlalchemy.exc import DBAPIError
 from app.auth.owner import Owner
 from app.db.models import (
     AIUsageCost,
+    AgentRun,
     Approval,
     FinancialEntry,
     Product,
@@ -36,6 +37,7 @@ BUSINESS_TABLES = (
     "approvals",
     "financial_entries",
     "ai_usage_costs",
+    "agent_runs",
 )
 
 
@@ -66,7 +68,7 @@ def pg_rls_setup(app, db_session):
     db_session.execute(
         text(
             f"GRANT SELECT, INSERT, UPDATE, DELETE ON "
-            f"businesses, products, tasks, approvals, financial_entries, ai_usage_costs "
+            f"businesses, products, tasks, approvals, financial_entries, ai_usage_costs, agent_runs "
             f"TO {RLS_ROLE}"
         )
     )
@@ -128,6 +130,18 @@ def pg_rls_setup(app, db_session):
                         input_tokens=10,
                         output_tokens=10,
                         estimated_cost_usd=Decimal("0.002000"),
+                    ),
+                    AgentRun(
+                        business_id=biz.id,
+                        task_id=task.id,
+                        agent_role="research",
+                        provider="stub",
+                        model="test-model",
+                        status="completed",
+                        turns_used=1,
+                        total_input_tokens=10,
+                        total_output_tokens=10,
+                        total_estimated_cost_usd=Decimal("0.002000"),
                     ),
                 ]
             )

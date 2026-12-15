@@ -90,8 +90,9 @@ class Settings(BaseSettings):
     default_task_retry_limit: int = Field(2, ge=0, le=10)
 
     # --- Capability locks --------------------------------------------------
-    # Locked off in Milestone 1. They will be unlocked in a later milestone,
-    # and even then the emergency stop overrides them.
+    # Both default to False. Agent execution can be opted-in from Milestone 4
+    # (and is still overridden by the global emergency stop). External actions
+    # remain locked off until explicitly unlocked in a later milestone.
     agent_execution_enabled: bool = False
     external_actions_enabled: bool = False
 
@@ -125,13 +126,13 @@ class Settings(BaseSettings):
             )
         return value
 
-    @field_validator("agent_execution_enabled", "external_actions_enabled")
+    @field_validator("external_actions_enabled")
     @classmethod
-    def _locked_in_milestone_1(cls, value: bool, info) -> bool:
+    def _external_actions_locked(cls, value: bool) -> bool:
         if value:
             raise ValueError(
-                f"{info.field_name.upper()} cannot be enabled in Milestone 1; "
-                "it will be unlocked in a later milestone"
+                "EXTERNAL_ACTIONS_ENABLED cannot be enabled yet; "
+                "external side effects remain locked off"
             )
         return value
 

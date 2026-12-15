@@ -3,10 +3,10 @@
 A central management platform for a portfolio of small businesses run with
 the help of AI agents.
 
-**Current status: Milestone 3, core backend API and approval governance.**
-It builds on Milestones 1 and 2 by adding Supabase JWT verification middleware, business-scoped permission and pause guards, per-business pause/resume, REST APIs for products, tasks, approval inbox (approve/reject/idempotent execute with emergency-stop and pause gates), actual finance ledger, and estimated AI usage rollups.
+**Current status: Milestone 4, bounded agent execution runtime and safety controls.**
+It builds on Milestones 1–3 by adding the `agent_runs` table (with PostgreSQL RLS), pluggable model and tracing adapters (working offline with no paid credentials required), a bounded task worker enforcing turn-by-turn emergency-stop, per-business pause, cost, turn, timeout, and retry limits, approval handoff for external actions, and owner-only Agent Runs endpoints.
 
-This milestone does not include AI agents, OpenAI SDK, Langfuse, external integrations, or a Streamlit dashboard. Those come in later milestones.
+This milestone does not include the Streamlit dashboard or live production deployment. External side-effecting actions remain locked off (`EXTERNAL_ACTIONS_ENABLED=false`).
 
 ---
 
@@ -170,7 +170,7 @@ from scratch using the real migrations.
 
 ---
 
-## API (Milestones 1, 2 & 3)
+## API (Milestones 1–4)
 
 | Method | Path | Auth | Purpose |
 |---|---|---|---|
@@ -195,6 +195,8 @@ from scratch using the real migrations.
 | GET | `/api/v1/businesses/{business_id}/finance/summary` | owner | Per-currency actual revenue/expense/net summary |
 | POST / GET | `/api/v1/businesses/{business_id}/ai-usage` & `/rollup` | owner | Record estimated AI usage costs and view per-business rollup |
 | GET | `/api/v1/portfolio/ai-usage/rollup` | owner | Owner-level portfolio estimated AI usage rollup |
+| GET | `/api/v1/businesses/{business_id}/agent-runs` | owner | List or fetch bounded agent execution runs for a business |
+| GET | `/api/v1/portfolio/agent-runs` | owner | Owner-level list of agent runs across all businesses |
 | GET | `/api/v1/portfolio/overview` | owner | Explicitly authorised owner-level portfolio view across all businesses |
 
 ---
